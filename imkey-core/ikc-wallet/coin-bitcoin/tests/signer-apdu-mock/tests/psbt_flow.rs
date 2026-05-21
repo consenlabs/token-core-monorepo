@@ -2,13 +2,14 @@
 //! substitute. The substitute cannot open HID or connect to a real device.
 use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::psbt::Psbt;
-use bitcoin::util::sighash::SighashCache;
+use bitcoin::secp256k1::{self, Message, Secp256k1, SecretKey};
+use bitcoin::sighash::SighashCache;
 use bitcoin::{
-    Address, EcdsaSighashType, Network, PackedLockTime, PublicKey, Script, Transaction, TxIn, TxOut,
+    absolute, transaction, Address, Amount, CompressedPublicKey, EcdsaSighashType, Network,
+    ScriptBuf, Transaction, TxIn, TxOut,
 };
 use coin_bitcoin::btcapi::PsbtInput;
 use ikc_device::device_binding::KEY_MANAGER;
-use secp256k1::{Message, Secp256k1, SecretKey};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -33,54 +34,58 @@ fn run_case(
     anyhow::Result<coin_bitcoin::btcapi::PsbtOutput>,
     Vec<Vec<u8>>,
     Transaction,
-    Script,
-    PublicKey,
+    ScriptBuf,
+    CompressedPublicKey,
 ) {
     let secp = Secp256k1::new();
     let signing_key = SecretKey::from_slice(&[1; 32]).unwrap();
-    let public = PublicKey::new(secp256k1::PublicKey::from_secret_key(&secp, &signing_key));
-    let input_script = Address::p2wpkh(&public, Network::Bitcoin)
-        .unwrap()
-        .script_pubkey();
+    let public = CompressedPublicKey(secp256k1::PublicKey::from_secret_key(&secp, &signing_key));
+    let input_script = Address::p2wpkh(&public, Network::Bitcoin).script_pubkey();
     let recipient = if is_p2wsh {
-        Address::from_str(DEST).unwrap().script_pubkey()
-    } else {
-        let other = SecretKey::from_slice(&[3; 32]).unwrap();
-        let other_public = PublicKey::new(secp256k1::PublicKey::from_secret_key(&secp, &other));
-        Address::p2wpkh(&other_public, Network::Bitcoin)
+        Address::from_str(DEST)
+            .unwrap()
+            .require_network(Network::Bitcoin)
             .unwrap()
             .script_pubkey()
+    } else {
+        let other = SecretKey::from_slice(&[3; 32]).unwrap();
+        let other_public =
+            CompressedPublicKey(secp256k1::PublicKey::from_secret_key(&secp, &other));
+        Address::p2wpkh(&other_public, Network::Bitcoin).script_pubkey()
     };
     let tx = Transaction {
-        version: 2,
-        lock_time: PackedLockTime::ZERO,
+        version: transaction::Version(2),
+        lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn::default()],
         output: vec![TxOut {
-            value: 5000,
+            value: Amount::from_sat(5000),
             script_pubkey: recipient,
         }],
     };
     let mut psbt = Psbt::from_unsigned_tx(tx.clone()).unwrap();
     psbt.inputs[0].witness_utxo = Some(TxOut {
-        value: 6000,
+        value: Amount::from_sat(6000),
         script_pubkey: input_script.clone(),
     });
     let sighash = SighashCache::new(&tx)
-        .segwit_signature_hash(
+        .p2wpkh_signature_hash(
             0,
-            &input_script.p2wpkh_script_code().unwrap(),
-            6000,
+            &input_script,
+            Amount::from_sat(6000),
             EcdsaSighashType::All,
         )
         .unwrap();
     let signature = secp
-        .sign_ecdsa(&Message::from_slice(&sighash[..]).unwrap(), &signing_key)
+        .sign_ecdsa(
+            &Message::from_digest_slice(&sighash[..]).unwrap(),
+            &signing_key,
+        )
         .serialize_compact();
     KEY_MANAGER.lock().pri_key = vec![2; 32];
     let records = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let capture = Arc::clone(&records);
     let version = version.to_owned();
-    let uncompressed = public.inner.serialize_uncompressed();
+    let uncompressed = public.0.serialize_uncompressed();
     ikc_transport::p2wsh_test_mock::install(Box::new(move |apdu, _| {
         let bytes = hex::decode(apdu)?;
         capture.lock().unwrap().push(bytes.clone());
@@ -103,7 +108,7 @@ fn run_case(
     let result = coin_bitcoin::psbt::sign_psbt(
         ACCOUNT,
         PsbtInput {
-            psbt: hex::encode(serialize(&psbt)),
+            psbt: hex::encode(psbt.serialize()),
             auto_finalize: true,
         },
         Network::Bitcoin,
@@ -125,25 +130,25 @@ fn sign_psbt_p2wsh_gates_old_applet_and_previews_new_applet() {
 
     let (result, trace, unsigned, input_script, public) = run_case("1.6.12", true);
     let result = result.unwrap();
-    let signed: Psbt = deserialize(&hex::decode(result.psbt).unwrap()).unwrap();
-    let tx = signed.extract_tx();
+    let signed = Psbt::deserialize(&hex::decode(result.psbt).unwrap()).unwrap();
+    let tx = signed.extract_tx().unwrap();
     assert_eq!(tx.output, unsigned.output);
-    assert!(tx.output[0].script_pubkey.is_v0_p2wsh());
+    assert!(tx.output[0].script_pubkey.is_p2wsh());
     let witness = tx.input[0].witness.to_vec();
     let sig = secp256k1::ecdsa::Signature::from_der(&witness[0][..witness[0].len() - 1]).unwrap();
     let hash = SighashCache::new(&tx)
-        .segwit_signature_hash(
+        .p2wpkh_signature_hash(
             0,
-            &input_script.p2wpkh_script_code().unwrap(),
-            6000,
+            &input_script,
+            Amount::from_sat(6000),
             EcdsaSighashType::All,
         )
         .unwrap();
     Secp256k1::verification_only()
         .verify_ecdsa(
-            &Message::from_slice(&hash[..]).unwrap(),
+            &Message::from_digest_slice(&hash[..]).unwrap(),
             &sig,
-            &public.inner,
+            &public.0,
         )
         .unwrap();
 
@@ -206,55 +211,60 @@ fn run_ordinary(
 ) -> (
     anyhow::Result<coin_bitcoin::common::TxSignResult>,
     Vec<Vec<u8>>,
-    Script,
+    ScriptBuf,
 ) {
     use coin_bitcoin::transaction::{BtcTransaction, Utxo};
     let secp = Secp256k1::new();
     let signing_key = SecretKey::from_slice(&[1; 32]).unwrap();
-    let public = PublicKey::new(secp256k1::PublicKey::from_secret_key(&secp, &signing_key));
-    let input = Address::p2wpkh(&public, Network::Bitcoin).unwrap();
+    let public = CompressedPublicKey(secp256k1::PublicKey::from_secret_key(&secp, &signing_key));
+    let input = Address::p2wpkh(&public, Network::Bitcoin);
     let dest = if is_p2wsh {
-        Address::from_str(DEST).unwrap()
+        Address::from_str(DEST)
+            .unwrap()
+            .require_network(Network::Bitcoin)
+            .unwrap()
     } else {
         let other = SecretKey::from_slice(&[3; 32]).unwrap();
         Address::p2wpkh(
-            &PublicKey::new(secp256k1::PublicKey::from_secret_key(&secp, &other)),
+            &CompressedPublicKey(secp256k1::PublicKey::from_secret_key(&secp, &other)),
             Network::Bitcoin,
         )
-        .unwrap()
     };
     let prevout = bitcoin::OutPoint {
         txid: bitcoin::Txid::from_str(&"00".repeat(32)).unwrap(),
         vout: 0,
     };
     let tx = Transaction {
-        version: 2,
-        lock_time: PackedLockTime::ZERO,
+        version: transaction::Version(2),
+        lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn {
             previous_output: prevout,
             ..TxIn::default()
         }],
         output: vec![TxOut {
-            value: 5000,
+            value: Amount::from_sat(5000),
             script_pubkey: dest.script_pubkey(),
         }],
     };
     let sighash = SighashCache::new(&tx)
-        .segwit_signature_hash(
+        .p2wpkh_signature_hash(
             0,
-            &input.script_pubkey().p2wpkh_script_code().unwrap(),
-            6000,
+            &input.script_pubkey(),
+            Amount::from_sat(6000),
             EcdsaSighashType::All,
         )
         .unwrap();
     let signature = secp
-        .sign_ecdsa(&Message::from_slice(&sighash[..]).unwrap(), &signing_key)
+        .sign_ecdsa(
+            &Message::from_digest_slice(&sighash[..]).unwrap(),
+            &signing_key,
+        )
         .serialize_compact();
     KEY_MANAGER.lock().pri_key = vec![2; 32];
     let records = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let capture = Arc::clone(&records);
     let version = version.to_owned();
-    let uncompressed = public.inner.serialize_uncompressed();
+    let uncompressed = public.0.serialize_uncompressed();
     ikc_transport::p2wsh_test_mock::install(Box::new(move |apdu, _| {
         let bytes = hex::decode(apdu)?;
         capture.lock().unwrap().push(bytes.clone());
@@ -310,17 +320,15 @@ fn ordinary_gate_versions_and_legacy_non_p2wsh() {
         let result = result.unwrap();
         let tx: Transaction = deserialize(&hex::decode(result.signature).unwrap()).unwrap();
         assert_eq!(tx.output[0].script_pubkey, expected);
-        assert!(tx.output[0].script_pubkey.is_v0_p2wsh());
+        assert!(tx.output[0].script_pubkey.is_p2wsh());
         let witness = tx.input[0].witness.to_vec();
-        let public = PublicKey::from_slice(&witness[1]).unwrap();
-        let input_script = Address::p2wpkh(&public, Network::Bitcoin)
-            .unwrap()
-            .script_pubkey();
+        let public = CompressedPublicKey::from_slice(&witness[1]).unwrap();
+        let input_script = Address::p2wpkh(&public, Network::Bitcoin).script_pubkey();
         let hash = SighashCache::new(&tx)
-            .segwit_signature_hash(
+            .p2wpkh_signature_hash(
                 0,
-                &input_script.p2wpkh_script_code().unwrap(),
-                6000,
+                &input_script,
+                Amount::from_sat(6000),
                 EcdsaSighashType::All,
             )
             .unwrap();
@@ -328,9 +336,9 @@ fn ordinary_gate_versions_and_legacy_non_p2wsh() {
             secp256k1::ecdsa::Signature::from_der(&witness[0][..witness[0].len() - 1]).unwrap();
         Secp256k1::verification_only()
             .verify_ecdsa(
-                &Message::from_slice(&hash[..]).unwrap(),
+                &Message::from_digest_slice(&hash[..]).unwrap(),
                 &sig,
-                &public.inner,
+                &public.0,
             )
             .unwrap();
         let ins31: Vec<_> = trace

@@ -1,25 +1,25 @@
 use super::*;
-use bitcoin::{PackedLockTime, Transaction, TxIn};
+use bitcoin::{absolute, transaction, Amount, ScriptBuf, Transaction, TxIn};
 use std::convert::TryInto;
 
 fn output(script: &str, value: u64) -> TxOut {
     TxOut {
-        value,
-        script_pubkey: Script::from(hex::decode(script).unwrap()),
+        value: Amount::from_sat(value),
+        script_pubkey: ScriptBuf::from_bytes(hex::decode(script).unwrap()),
     }
 }
 
 fn make_psbt(outputs: Vec<TxOut>, input_value: u64) -> Psbt {
     let tx = Transaction {
-        version: 2,
-        lock_time: PackedLockTime::ZERO,
+        version: transaction::Version(2),
+        lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn::default()],
         output: outputs,
     };
     let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
     psbt.inputs[0].witness_utxo = Some(TxOut {
-        value: input_value,
-        script_pubkey: Script::new(),
+        value: Amount::from_sat(input_value),
+        script_pubkey: ScriptBuf::new(),
     });
     psbt
 }
@@ -126,7 +126,7 @@ fn p2wsh_records_keep_v0_and_paginate_with_other_types() {
                 assert_eq!(u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize, idx);
                 assert_eq!(
                     u64::from_le_bytes(bytes[at + 2..at + 10].try_into().unwrap()),
-                    expected[idx].value
+                    expected[idx].value.to_sat()
                 );
                 let envelope = bytes[at + 10] as usize;
                 assert_eq!(bytes[at + 11], prefix);
