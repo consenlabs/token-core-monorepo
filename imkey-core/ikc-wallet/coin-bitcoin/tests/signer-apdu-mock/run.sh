@@ -20,6 +20,7 @@ test_dir = pathlib.Path(sys.argv[3])
 vendor = 'vendor/crypto-common-0.1.7'
 shutil.copytree(repo / vendor, tmp / vendor)
 crates = [
+    'common/wallet-core-common',
     'imkey-core/ikc-common',
     'imkey-core/ikc-device',
     'imkey-core/ikc-transport',
