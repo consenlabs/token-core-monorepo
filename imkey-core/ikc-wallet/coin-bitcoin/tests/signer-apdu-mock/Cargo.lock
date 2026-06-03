@@ -244,6 +244,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
+ "block-buffer",
  "crypto-common 0.2.2",
  "inout",
 ]
@@ -354,6 +355,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "ctr"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]
@@ -741,13 +751,10 @@ dependencies = [
 name = "ikc-common"
 version = "0.1.0"
 dependencies = [
- "aes",
  "anyhow",
- "base64",
  "bitcoin",
  "byteorder",
  "bytes",
- "cbc",
  "hex",
  "http-body-util",
  "hyper",
@@ -755,14 +762,10 @@ dependencies = [
  "hyper-tls",
  "hyper-util",
  "lazy_static",
- "num-bigint",
- "num-integer",
- "num-traits",
  "parking_lot",
  "prost",
  "prost-types",
  "regex",
- "secp256k1 0.31.1",
  "serde",
  "serde_derive",
  "serde_json",
@@ -1856,10 +1859,17 @@ name = "wallet-core-common"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "anyhow",
+ "base64",
  "bitcoin",
  "cbc",
+ "ctr",
  "hex",
  "keccak-hash",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "secp256k1 0.31.1",
  "serde",
 ]
 
