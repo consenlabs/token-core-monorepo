@@ -66,12 +66,12 @@ fn p2wsh_cannot_sign_without_successful_preview() {
     let mut signer =
         PsbtSigner::new(&mut psbt, "m/84'/0'/0'", false, Network::Bitcoin, false).unwrap();
     assert_eq!(
-        signer.sign(&vec![]).unwrap_err().to_string(),
+        signer.sign(&[]).unwrap_err().to_string(),
         "imkey_user_not_confirmed"
     );
     assert!(signer.tx_preview(Network::Bitcoin).is_err());
     assert_eq!(
-        signer.sign(&vec![]).unwrap_err().to_string(),
+        signer.sign(&[]).unwrap_err().to_string(),
         "imkey_user_not_confirmed"
     );
 }
@@ -165,7 +165,7 @@ fn poisoned_p2wsh_state_fails_closed() {
         "imkey_user_not_confirmed"
     );
     assert_eq!(
-        signer.sign(&vec![]).unwrap_err().to_string(),
+        signer.sign(&[]).unwrap_err().to_string(),
         "imkey_user_not_confirmed"
     );
 }
