@@ -1,4 +1,7 @@
-use crate::constants::{BTC_AID, COSMOS_AID, EOS_AID, ETH_AID, LC_MAX};
+use crate::constants::{
+    APDU_RSP_BLE_UPGRADE_CANCEL, APDU_RSP_SWITCH_BL_STATUS_SUCCESS, BTC_AID, COSMOS_AID, EOS_AID,
+    ETH_AID, LC_MAX,
+};
 use crate::error::ApduError;
 use crate::{Result, ToHex};
 use hex;
@@ -674,6 +677,8 @@ impl ApduCheck {
             "F081" => Err(ApduError::ImkeyPinNotVerified.into()),
             "6F01" => Err(ApduError::ImkeyBluetoothChannelError.into()),
             "6944" => Err(ApduError::ImkeyCancelMnemonicCheck.into()),
+            APDU_RSP_BLE_UPGRADE_CANCEL => Err(ApduError::ImkeyBleUpgradeCancel.into()),
+            APDU_RSP_SWITCH_BL_STATUS_SUCCESS => Ok(()),
             _ => Err(anyhow!("imkey_command_execute_fail_{}", response_data)), //Err(ApduError::ImkeyCommandExecuteFail.into())
         }
     }
@@ -1105,6 +1110,15 @@ mod tests {
             ApduCheck::check_response("006943").unwrap_err().to_string(),
             "imkey_command_execute_fail_6943"
         );
+        assert_eq!(
+            ApduCheck::check_response("006944").unwrap_err().to_string(),
+            "imkey_cancel_mnemonic_check"
+        );
+        assert_eq!(
+            "imkey_ble_upgrade_cancel",
+            ApduCheck::check_response("0090A5").unwrap_err().to_string()
+        );
+        assert!(ApduCheck::check_response("00905A").is_ok());
         assert!(ApduCheck::check_response("000000").is_err());
     }
 }

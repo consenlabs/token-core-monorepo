@@ -52,6 +52,8 @@ pub enum ApduError {
     ImkeyPinNotVerified,
     #[error("imkey_cancel_mnemonic_check")]
     ImkeyCancelMnemonicCheck,
+    #[error("imkey_ble_upgrade_cancel")]
+    ImkeyBleUpgradeCancel,
 }
 
 #[derive(Error, Debug, PartialOrd, PartialEq)]
