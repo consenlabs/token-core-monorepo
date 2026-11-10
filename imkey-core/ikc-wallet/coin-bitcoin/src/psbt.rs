@@ -2137,4 +2137,6 @@ mod test {
 }
 
 #[cfg(test)]
+mod async_p2wsh;
+#[cfg(test)]
 mod p2wsh_preview_regression;
