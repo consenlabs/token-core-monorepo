@@ -2048,6 +2048,7 @@ dependencies = [
  "ikc-transport",
  "lazy_static",
  "log",
+ "num-bigint-dig",
  "parking_lot",
  "prost",
  "prost-types",
@@ -2059,6 +2060,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "sha1",
+ "sha2 0.10.6",
  "thiserror",
 ]
 
@@ -2644,6 +2646,7 @@ dependencies = [
  "num-iter",
  "num-traits",
  "rand 0.8.5",
+ "serde",
  "smallvec",
  "zeroize",
 ]
