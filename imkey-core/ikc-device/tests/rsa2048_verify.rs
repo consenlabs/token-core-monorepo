@@ -6,31 +6,32 @@
 //!   - A2: External RSA-2048 CRT private key import (`setP/setQ/setDP1/setDQ1/setPQ`)
 //!   - A3: RSASSA-PKCS1-v1_5 + SHA-256 pre-computed hash signing via
 //!         `Cipher.ALG_RSA_NOPAD` (MODE_ENCRYPT / MODE_DECRYPT),
-//!         `Cipher.ALG_RSA_PKCS1` (MODE_ENCRYPT), and `Signature.ALG_RSA_SHA_256_PKCS1` baseline
+//!         `Cipher.ALG_RSA_PKCS1` (MODE_ENCRYPT), and `Signature.signPreComputedHash`.
+//!         `Signature.ALG_RSA_SHA_256_PKCS1` signs the original message as a baseline.
 //!   - A4: On-chip `KeyPair(ALG_RSA_CRT, 2048).genKeyPair()` + timing + pubkey export + sign verify
 //!   - A5: ECDSA P-256 (`secp256r1`) WebAuthn assertion verification (`authenticatorData || SHA-256(clientDataJSON)`)
 //!   - A6: Per-operation latency measurements (ms)
 //!   - Storage: EEPROM key persistence across power cycles + `CoinManager.PersonalizeData` capacity probe + monotonic counter
 //!
-//! IMPORTANT HID NOTE:
-//!   `ikc-transport/src/hid_api.rs::read_device_response` currently computes
-//!   `msg_size = (buf[5] as u8) + (buf[6] as u8)` (instead of big-endian u16), which truncates
-//!   responses >= 256 bytes. Therefore this test suite uses buffered 128-byte chunked reads
-//!   (`P2 |= 0x80` + `INS_READ_BUFFER`) by default so every HID response is <= 130 bytes and works
-//!   reliably without modifying production `ikc-transport`.
+//! RSA responses are read in 128-byte chunks for compatibility with the verification Applet.
 
 use anyhow::{anyhow, bail, Context, Result};
 use ikc_transport::hid_api::hid_connect;
 use ikc_transport::message::send_apdu_timeout;
 use num_bigint_dig::Sign;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use rsa::{BigUint, PaddingScheme, PublicKey, PublicKeyParts, RsaPrivateKey, RsaPublicKey};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::convert::TryInto;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Once;
-use std::time::Instant;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // -----------------------------------------------------------------------------
 // Configurable test parameters (can also override via environment variables)
@@ -39,8 +40,7 @@ use std::time::Instant;
 const DEFAULT_DEVICE_MODEL: &str = "imKey Pro";
 /// Default Instance AID for RsaVerifyApplet: ASCII "i_rsa"
 const DEFAULT_RSA_VERIFY_AID: &str = "695F727361";
-/// Use buffered 128B chunk mode for 256B RSA signatures (avoids hid_api.rs >=256B length bug)
-const USE_BUFFERED_MODE: bool = true;
+const REQUIRED_APPLET_VERSION: &str = "1.1.00";
 /// Default APDU timeout (seconds) for normal commands
 const DEFAULT_TIMEOUT_SEC: i32 = 30;
 /// Extended APDU timeout (seconds) for on-chip RSA-2048 keypair generation
@@ -51,7 +51,6 @@ const CLA: u8 = 0x80;
 const INS_GET_INFO: u8 = 0x01;
 const INS_PROBE_CAPS: u8 = 0x10;
 const INS_RSA_IMPORT_CRT: u8 = 0x20;
-const INS_RSA_IMPORT_PUB: u8 = 0x21;
 const INS_RSA_SIGN: u8 = 0x22;
 const INS_RSA_GEN_KEYPAIR: u8 = 0x23;
 const INS_RSA_GET_PUBKEY: u8 = 0x24;
@@ -64,6 +63,16 @@ const INS_COUNTER_INC: u8 = 0x51;
 const P2_FLAG_BUFFERED: u8 = 0x80;
 const KEY_SLOT_IMPORTED: u8 = 0x00;
 const KEY_SLOT_GENERATED: u8 = 0x01;
+const RSA2048_BYTES: usize = 256;
+const RSA_SIGNATURE_CHUNK: u8 = 128;
+const RSA_MODE_MESSAGE: u8 = 0x04;
+const RSA_MODES: [(u8, &str); 5] = [
+    (0x06, "Signature.signPreComputedHash"),
+    (0x01, "Cipher.ALG_RSA_NOPAD + MODE_ENCRYPT"),
+    (0x02, "Cipher.ALG_RSA_NOPAD + MODE_DECRYPT"),
+    (0x03, "Cipher.ALG_RSA_PKCS1 + MODE_ENCRYPT"),
+    (RSA_MODE_MESSAGE, "Signature.ALG_RSA_SHA_256_PKCS1"),
+];
 
 // Verified fallback NIST P-256 WebAuthn vector (used only if `openssl` CLI is unavailable)
 const FALLBACK_P256_PUB_W_HEX: &str =
@@ -74,7 +83,12 @@ const FALLBACK_CLIENT_DATA_JSON: &str = r#"{"type":"webauthn.get","challenge":"i
 const FALLBACK_P256_DER_SIG_HEX: &str =
     "3044022100EC31373CD7B4CC020971E6CF74C782D07C3AC72F5BBE15ED52F24EA860F0A767021F2ED08AA0BC5A0583821C0D10A02ECBDFF330579829644DD3797967108A4C29";
 
-static HID_INIT: Once = Once::new();
+static HID_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+static CARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_card_for_test() -> MutexGuard<'static, ()> {
+    CARD_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 // -----------------------------------------------------------------------------
 // APDU transport & formatting helpers
@@ -98,19 +112,14 @@ fn verbose_apdu() -> bool {
 }
 
 fn connect_hid_once() -> Result<()> {
-    let mut init_err: Option<String> = None;
-    HID_INIT.call_once(|| {
-        if let Err(e) = hid_connect(DEFAULT_DEVICE_MODEL) {
-            init_err = Some(format!("{:?}", e));
-        }
-    });
-    if let Some(err) = init_err {
-        bail!("hid_connect(\"{}\") failed: {}", DEFAULT_DEVICE_MODEL, err);
-    }
-    Ok(())
+    HID_INIT
+        .get_or_init(|| hid_connect(DEFAULT_DEVICE_MODEL).map_err(|err| format!("{err:#}")))
+        .as_ref()
+        .map(|_| ())
+        .map_err(|err| anyhow!("hid_connect({DEFAULT_DEVICE_MODEL}) failed: {err}"))
 }
 
-fn build_apdu(cla: u8, ins: u8, p1: u8, p2: u8, data: &[u8], le: Option<u8>) -> String {
+fn build_apdu(cla: u8, ins: u8, p1: u8, p2: u8, data: &[u8], le: u8) -> String {
     assert!(
         data.len() <= 255,
         "Short APDU Lc overflow: {} bytes",
@@ -125,9 +134,7 @@ fn build_apdu(cla: u8, ins: u8, p1: u8, p2: u8, data: &[u8], le: Option<u8>) -> 
         raw.push(data.len() as u8);
         raw.extend_from_slice(data);
     }
-    if let Some(le_byte) = le {
-        raw.push(le_byte);
-    }
+    raw.push(le);
     hex::encode_upper(raw)
 }
 
@@ -153,9 +160,12 @@ fn transmit(apdu_hex: &str, timeout_sec: i32) -> Result<ApduResp> {
     let mut data = raw[..raw.len() - 2].to_vec();
 
     // Auto-handle T=0 GET RESPONSE (61xx) if returned by transport/COS
-    while (sw & 0xFF00) == 0x6100 {
+    for _ in 0..4 {
+        if sw & 0xFF00 != 0x6100 {
+            break;
+        }
         let rem = (sw & 0x00FF) as u8;
-        let get_resp = build_apdu(0x00, 0xC0, 0x00, 0x00, &[], Some(rem));
+        let get_resp = build_apdu(0x00, 0xC0, 0x00, 0x00, &[], rem);
         let t2 = Instant::now();
         let next_hex = send_apdu_timeout(get_resp, timeout_sec)
             .map_err(|e| anyhow!("GET RESPONSE failed: {:?}", e))?;
@@ -168,6 +178,10 @@ fn transmit(apdu_hex: &str, timeout_sec: i32) -> Result<ApduResp> {
         data.extend_from_slice(&raw[..raw.len() - 2]);
     }
 
+    if sw & 0xFF00 == 0x6100 {
+        bail!("Too many GET RESPONSE continuations");
+    }
+
     Ok(ApduResp {
         data,
         sw,
@@ -175,48 +189,83 @@ fn transmit(apdu_hex: &str, timeout_sec: i32) -> Result<ApduResp> {
     })
 }
 
-fn select_verify_applet() -> Result<String> {
+fn select_verify_applet() -> Result<()> {
     connect_hid_once()?;
     let aid_bytes = hex::decode(target_aid()).context("Invalid IMKEY_RSA_AID hex")?;
-    let apdu = build_apdu(0x00, 0xA4, 0x04, 0x00, &aid_bytes, None);
+    if !(5..=16).contains(&aid_bytes.len()) {
+        bail!("IMKEY_RSA_AID must contain 5 to 16 bytes");
+    }
+    let apdu = build_apdu(
+        0x00,
+        0xA4,
+        0x04,
+        0x00,
+        &aid_bytes,
+        REQUIRED_APPLET_VERSION.len() as u8,
+    );
     let resp = transmit(&apdu, DEFAULT_TIMEOUT_SEC)?;
-    if resp.sw != 0x9000 {
+    require_response(
+        &resp,
+        REQUIRED_APPLET_VERSION.len(),
+        "SELECT RsaVerifyApplet",
+    )?;
+    if resp.data != REQUIRED_APPLET_VERSION.as_bytes() {
         bail!(
-            "SELECT RsaVerifyApplet ({}) failed: SW=0x{:04X}",
-            target_aid(),
-            resp.sw
+            "SELECT RsaVerifyApplet: expected version {REQUIRED_APPLET_VERSION}, got {}",
+            String::from_utf8_lossy(&resp.data)
         );
     }
-    let version = String::from_utf8_lossy(&resp.data).to_string();
-    Ok(version)
+    println!(
+        "[PASS] SELECT RsaVerifyApplet {} ({REQUIRED_APPLET_VERSION})",
+        target_aid()
+    );
+    Ok(())
 }
 
-fn read_buffered_sig(total_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(total_len);
-    let mut off = 0usize;
-    while off < total_len {
-        let chunk = std::cmp::min(128, total_len - off) as u8;
-        let apdu = build_apdu(CLA, INS_READ_BUFFER, off as u8, chunk, &[], Some(chunk));
+fn require_response(resp: &ApduResp, expected_len: usize, name: &str) -> Result<()> {
+    if resp.sw != 0x9000 || resp.data.len() != expected_len {
+        bail!(
+            "{name}: SW={:04X}, expected {expected_len} data bytes, got {}",
+            resp.sw,
+            resp.data.len()
+        );
+    }
+    Ok(())
+}
+
+fn apdu_tuple(data: &[u8]) -> (u8, u16) {
+    (data[0], u16::from_be_bytes([data[1], data[2]]))
+}
+
+fn require_ok_tuple(data: &[u8], name: &str) -> Result<()> {
+    let (err_type, reason) = apdu_tuple(data);
+    if (err_type, reason) != (0, 0) {
+        bail!("{name}: {}", fmt_err_tuple(err_type, reason));
+    }
+    Ok(())
+}
+
+fn read_buffered_sig() -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(RSA2048_BYTES);
+    for off in [0, RSA_SIGNATURE_CHUNK] {
+        let apdu = build_apdu(
+            CLA,
+            INS_READ_BUFFER,
+            off,
+            RSA_SIGNATURE_CHUNK,
+            &[],
+            RSA_SIGNATURE_CHUNK,
+        );
         let resp = transmit(&apdu, DEFAULT_TIMEOUT_SEC)?;
-        if resp.sw != 0x9000 {
-            bail!(
-                "INS_READ_BUFFER failed at off={}: SW=0x{:04X}",
-                off,
-                resp.sw
-            );
-        }
-        if resp.data.is_empty() {
-            bail!("INS_READ_BUFFER returned 0 bytes at off={}", off);
-        }
+        require_response(&resp, RSA_SIGNATURE_CHUNK as usize, "INS_READ_BUFFER")?;
         out.extend_from_slice(&resp.data);
-        off += resp.data.len();
     }
     Ok(out)
 }
 
 fn fmt_err_tuple(err_type: u8, reason: u16) -> String {
     match err_type {
-        0x00 => "OK".to_string(),
+        0x00 if reason == 0 => "OK".to_string(),
         0x01 => {
             let name = match reason {
                 1 => "ILLEGAL_VALUE",
@@ -359,7 +408,10 @@ fn generate_webauthn_p256_vector() -> Result<WebAuthnP256Vector> {
     if let Ok(vec) = generate_webauthn_p256_via_openssl() {
         return Ok(vec);
     }
-    // Fallback to pre-verified NIST P-256 vector (works on Windows even without openssl in PATH)
+    fixed_webauthn_p256_vector()
+}
+
+fn fixed_webauthn_p256_vector() -> Result<WebAuthnP256Vector> {
     let pub_w_65 = hex::decode(FALLBACK_P256_PUB_W_HEX)?;
     let auth_data = hex::decode(FALLBACK_AUTH_DATA_HEX)?;
     let client_data_json = FALLBACK_CLIENT_DATA_JSON.as_bytes().to_vec();
@@ -382,9 +434,9 @@ fn generate_webauthn_p256_via_openssl() -> Result<WebAuthnP256Vector> {
     let tmp_dir = env::temp_dir().join(format!(
         "imkey_p256_verify_{}_{}",
         std::process::id(),
-        Instant::now().elapsed().as_nanos()
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     ));
-    fs::create_dir_all(&tmp_dir)?;
+    fs::create_dir(&tmp_dir)?;
 
     let res = (|| -> Result<WebAuthnP256Vector> {
         let kp_pem = tmp_dir.join("ec.pem");
@@ -484,16 +536,10 @@ struct InfoSnapshot {
 
 fn step_get_info() -> Result<InfoSnapshot> {
     let resp = transmit(
-        &build_apdu(CLA, INS_GET_INFO, 0x00, 0x00, &[], None),
+        &build_apdu(CLA, INS_GET_INFO, 0x00, 0x00, &[], 19),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if resp.sw != 0x9000 || resp.data.len() < 19 {
-        bail!(
-            "INS_GET_INFO failed: SW=0x{:04X}, len={}",
-            resp.sw,
-            resp.data.len()
-        );
-    }
+    require_response(&resp, 19, "INS_GET_INFO")?;
     let d = &resp.data;
     Ok(InfoSnapshot {
         version: String::from_utf8_lossy(&d[0..6]).to_string(),
@@ -524,30 +570,38 @@ fn print_info(label: &str, info: &InfoSnapshot) {
     );
 }
 
-fn step_probe_caps() -> Result<Vec<(u8, u8, u16)>> {
+type Capability = (u8, u8, u16);
+
+fn require_rsa2048_capability(caps: &[Capability]) -> Result<()> {
+    match caps.iter().find(|(id, _, _)| *id == 0x01) {
+        Some((_, 0, 0)) => Ok(()),
+        Some((_, err_type, reason)) => bail!(
+            "RSA-2048 CRT KeyBuilder: {}",
+            fmt_err_tuple(*err_type, *reason)
+        ),
+        None => bail!("Missing RSA-2048 CRT capability"),
+    }
+}
+
+fn step_probe_caps() -> Result<Vec<Capability>> {
     let resp = transmit(
-        &build_apdu(CLA, INS_PROBE_CAPS, 0x00, 0x00, &[], None),
+        &build_apdu(CLA, INS_PROBE_CAPS, 0x00, 0x00, &[], 56),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if resp.sw != 0x9000 || resp.data.len() % 4 != 0 {
-        bail!(
-            "INS_PROBE_CAPS failed: SW=0x{:04X}, len={}",
-            resp.sw,
-            resp.data.len()
-        );
-    }
+    require_response(&resp, 56, "INS_PROBE_CAPS")?;
     println!(
-        "\n=== [A1/A3/A4/A5] COS Capability Matrix ({:.1} ms) ===",
+        "\n[A1/A3/A4/A5] Capability matrix ({:.1} ms RTT)",
         resp.elapsed_ms
     );
-    let mut results = Vec::new();
-    for chunk in resp.data.chunks_exact(4) {
+    let mut results = Vec::with_capacity(14);
+    for (id, chunk) in (1..=14).zip(resp.data.chunks_exact(4)) {
         let cid = chunk[0];
-        let err_type = chunk[1];
-        let reason = u16::from_be_bytes([chunk[2], chunk[3]]);
+        if cid != id {
+            bail!("Capability matrix entry {id:02X} returned {cid:02X}");
+        }
+        let (err_type, reason) = apdu_tuple(&chunk[1..]);
         println!(
-            "  0x{:02X} {:44} : {}",
-            cid,
+            "  0x{cid:02X} {:44} : {}",
             cap_name(cid),
             fmt_err_tuple(err_type, reason)
         );
@@ -556,256 +610,259 @@ fn step_probe_caps() -> Result<Vec<(u8, u8, u16)>> {
     Ok(results)
 }
 
-fn rsa_sign_on_card(
-    mode: u8,
-    key_slot: u8,
-    payload: &[u8],
-) -> Result<(Result<Vec<u8>, String>, f64)> {
-    let p2 = key_slot
-        | if USE_BUFFERED_MODE {
-            P2_FLAG_BUFFERED
-        } else {
-            0x00
-        };
-    let resp = transmit(
-        &build_apdu(CLA, INS_RSA_SIGN, mode, p2, payload, None),
-        DEFAULT_TIMEOUT_SEC,
-    )?;
-    if resp.sw != 0x9000 {
-        return Ok((Err(format!("SW=0x{:04X}", resp.sw)), resp.elapsed_ms));
-    }
-    if USE_BUFFERED_MODE {
-        if resp.data.len() < 5 {
-            return Ok((
-                Err(format!("short meta len={}", resp.data.len())),
-                resp.elapsed_ms,
-            ));
-        }
-        let err_type = resp.data[0];
-        let reason = u16::from_be_bytes([resp.data[1], resp.data[2]]);
-        if err_type != 0 {
-            return Ok((Err(fmt_err_tuple(err_type, reason)), resp.elapsed_ms));
-        }
-        let out_len = u16::from_be_bytes([resp.data[3], resp.data[4]]) as usize;
-        let sig = read_buffered_sig(out_len)?;
-        Ok((Ok(sig), resp.elapsed_ms))
+fn rsa_mode_payload<'a>(mode: u8, message: &'a [u8], digest: &'a [u8; 32]) -> &'a [u8] {
+    if mode == RSA_MODE_MESSAGE {
+        message
     } else {
-        if resp.data.len() == 3 {
-            let err_type = resp.data[0];
-            let reason = u16::from_be_bytes([resp.data[1], resp.data[2]]);
-            return Ok((Err(fmt_err_tuple(err_type, reason)), resp.elapsed_ms));
-        }
-        Ok((Ok(resp.data), resp.elapsed_ms))
+        digest
     }
 }
 
-fn step_android_import_and_sign() -> Result<(Option<u8>, Vec<(u8, &'static str, String, f64)>)> {
-    println!(
-        "\n=== [A2/A3/A6] Android External RSA-2048 CRT Import & Pre-Computed Hash Signing ==="
-    );
-    let mat = generate_rsa2048_crt_material()?;
-
-    // Clear previous imported key
-    let clr = transmit(
-        &build_apdu(CLA, INS_RSA_IMPORT_CRT, 0x00, 0x00, &[], None),
+fn rsa_sign_on_card(mode: u8, key_slot: u8, payload: &[u8]) -> Result<Option<(Vec<u8>, f64)>> {
+    let resp = transmit(
+        &build_apdu(
+            CLA,
+            INS_RSA_SIGN,
+            mode,
+            key_slot | P2_FLAG_BUFFERED,
+            payload,
+            5,
+        ),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if clr.sw != 0x9000 {
-        bail!("CRT clearKey failed: SW=0x{:04X}", clr.sw);
+    require_response(&resp, 5, "INS_RSA_SIGN")?;
+    let (err_type, reason) = apdu_tuple(&resp.data);
+    if err_type == 1 && matches!(reason, 1 | 3 | 4 | 5) {
+        println!(
+            "  Mode 0x{mode:02X}: REJECTED ({})",
+            fmt_err_tuple(err_type, reason)
+        );
+        return Ok(None);
     }
+    require_ok_tuple(&resp.data, "INS_RSA_SIGN")?;
+    let out_len = u16::from_be_bytes([resp.data[3], resp.data[4]]) as usize;
+    if out_len != RSA2048_BYTES {
+        bail!("INS_RSA_SIGN: expected {RSA2048_BYTES} signature bytes, got {out_len}");
+    }
+    let sig = read_buffered_sig()?;
+    Ok(Some((sig, resp.elapsed_ms)))
+}
 
-    // Import P, Q, DP1, DQ1, PQ (each 128B)
+fn step_android_import() -> Result<Rsa2048CrtMaterial> {
+    println!("\n[A2] Android external RSA-2048 CRT import");
+    let mat = generate_rsa2048_crt_material()?;
+    let clr = transmit(
+        &build_apdu(CLA, INS_RSA_IMPORT_CRT, 0x00, 0x00, &[], 4),
+        DEFAULT_TIMEOUT_SEC,
+    )?;
+    require_response(&clr, 4, "CRT clearKey")?;
+    require_ok_tuple(&clr.data, "CRT clearKey")?;
+    if clr.data[3] != 0 {
+        bail!("CRT clearKey left the key initialized");
+    }
     for (p1, name, bytes) in [
-        (0x01u8, "P", &mat.p),
-        (0x02u8, "Q", &mat.q),
-        (0x03u8, "DP1", &mat.dp1),
-        (0x04u8, "DQ1", &mat.dq1),
-        (0x05u8, "PQ", &mat.pq),
+        (0x01, "P", &mat.p),
+        (0x02, "Q", &mat.q),
+        (0x03, "DP1", &mat.dp1),
+        (0x04, "DQ1", &mat.dq1),
+        (0x05, "PQ", &mat.pq),
     ] {
-        let r = transmit(
-            &build_apdu(CLA, INS_RSA_IMPORT_CRT, p1, 0x00, bytes, None),
+        let resp = transmit(
+            &build_apdu(CLA, INS_RSA_IMPORT_CRT, p1, 0x00, bytes, 4),
             DEFAULT_TIMEOUT_SEC,
         )?;
-        if r.sw != 0x9000 || r.data.len() < 4 || r.data[0] != 0 {
-            let detail = if r.data.len() >= 3 {
-                fmt_err_tuple(r.data[0], u16::from_be_bytes([r.data[1], r.data[2]]))
-            } else {
-                format!("SW=0x{:04X}", r.sw)
-            };
-            bail!("Import CRT {} failed: {}", name, detail);
+        require_response(&resp, 4, name)?;
+        require_ok_tuple(&resp.data, name)?;
+        let initialized = u8::from(p1 == 0x05);
+        if resp.data[3] != initialized {
+            bail!(
+                "Import CRT {name}: isInitialized={}, expected {initialized}",
+                resp.data[3]
+            );
         }
         println!(
-            "  Import {:3} (128B): OK, isInitialized={} ({:.1} ms)",
-            name, r.data[3], r.elapsed_ms
+            "  Import {name:3} (128B): initialized={initialized} ({:.1} ms RTT)",
+            resp.elapsed_ms
         );
     }
-
-    // Import matching public key (optional, enables on-card self-verify mode 0x05)
-    let _ = transmit(
-        &build_apdu(CLA, INS_RSA_IMPORT_PUB, 0x01, 0x00, &mat.n[..128], None),
+    let status = transmit(
+        &build_apdu(CLA, INS_RSA_IMPORT_CRT, 0x10, 0x00, &[], 6),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    let _ = transmit(
-        &build_apdu(CLA, INS_RSA_IMPORT_PUB, 0x02, 0x00, &mat.n[128..], None),
-        DEFAULT_TIMEOUT_SEC,
-    )?;
-    let _ = transmit(
-        &build_apdu(CLA, INS_RSA_IMPORT_PUB, 0x03, 0x00, &mat.e, None),
-        DEFAULT_TIMEOUT_SEC,
-    )?;
-
-    // Compute reference RSASSA-PKCS1-v1_5 + SHA-256 signature locally on host
-    let message = b"imKey-Android-APK-v2-Signing-Payload-Test-2026";
-    let digest = sha256_bytes(message);
-    let expected_sig = mat
-        .priv_key
-        .sign(PaddingScheme::new_pkcs1v15_sign::<Sha256>(), &digest)
-        .context("Host reference RSA signing failed")?;
-    assert_eq!(expected_sig.len(), 256);
-
-    let modes: [(u8, &str, &[u8]); 4] = [
-        (0x01, "Cipher.ALG_RSA_NOPAD + MODE_ENCRYPT", &digest),
-        (0x02, "Cipher.ALG_RSA_NOPAD + MODE_DECRYPT", &digest),
-        (0x03, "Cipher.ALG_RSA_PKCS1 + MODE_ENCRYPT", &digest),
-        (0x04, "Signature.ALG_RSA_SHA_256_PKCS1 (baseline)", message),
-    ];
-
-    let mut working_prehash_mode: Option<u8> = None;
-    let mut summary = Vec::new();
-    for (mode, label, input) in modes {
-        let (outcome, ms) = rsa_sign_on_card(mode, KEY_SLOT_IMPORTED, input)?;
-        match outcome {
-            Ok(sig) => {
-                let exact = sig == expected_sig;
-                let status = if exact {
-                    if mode <= 0x03 && working_prehash_mode.is_none() {
-                        working_prehash_mode = Some(mode);
-                    }
-                    "PASS (bit-exact match)".to_string()
-                } else {
-                    format!("FAIL (mismatch! got {}B)", sig.len())
-                };
-                println!(
-                    "  Mode 0x{:02X} {:42} : {} ({:.1} ms)",
-                    mode, label, status, ms
-                );
-                summary.push((mode, label, status, ms));
-            }
-            Err(err) => {
-                println!(
-                    "  Mode 0x{:02X} {:42} : UNSUPPORTED ({}, {:.1} ms)",
-                    mode, label, err, ms
-                );
-                summary.push((mode, label, format!("UNSUPPORTED: {}", err), ms));
-            }
-        }
-    }
-
-    // On-card self-verify (valid message)
-    let sv = transmit(
-        &build_apdu(CLA, INS_RSA_SIGN, 0x05, KEY_SLOT_IMPORTED, message, None),
-        DEFAULT_TIMEOUT_SEC,
-    )?;
-    if sv.sw == 0x9000 && sv.data.len() >= 4 && sv.data[0] == 0 {
-        println!(
-            "  On-card RSA self-verify (valid msg): ok={} ({:.1} ms)",
-            sv.data[3], sv.elapsed_ms
+    require_response(&status, 6, "CRT import status")?;
+    require_ok_tuple(&status.data, "CRT import status")?;
+    if status.data[3..] != [1, 0x08, 0x00] {
+        bail!(
+            "Expected initialized RSA-2048 key, got {}",
+            hex::encode_upper(status.data)
         );
     }
-
-    Ok((working_prehash_mode, summary))
+    Ok(mat)
 }
 
-fn step_ios_onchip_keygen_and_sign(sign_mode: u8) -> Result<(f64, f64)> {
-    println!("\n=== [A4] iOS On-Chip RSA-2048 CRT KeyPair Generation & Verification ===");
-    println!("  Calling KeyPair(ALG_RSA_CRT, 2048).genKeyPair() ... (may take several seconds)");
+fn step_android_sign(mat: &Rsa2048CrtMaterial) -> Result<u8> {
+    println!("\n[A3/A6] Android RSASSA-PKCS1-v1_5 SHA-256 signing");
+    let message = b"imKey-Android-APK-v2-Signing-Payload-Test-2026";
+    let digest = sha256_bytes(message);
+    let expected = mat
+        .priv_key
+        .sign(PaddingScheme::new_pkcs1v15_sign::<Sha256>(), &digest)?;
+    check_android_signatures(&expected, |mode| {
+        let payload = rsa_mode_payload(mode, message, &digest);
+        rsa_sign_on_card(mode, KEY_SLOT_IMPORTED, payload)
+    })
+}
+
+fn check_android_signatures(
+    expected: &[u8],
+    mut sign: impl FnMut(u8) -> Result<Option<(Vec<u8>, f64)>>,
+) -> Result<u8> {
+    let mut prehash_mode = None;
+    let mut failures = Vec::new();
+    for (mode, label) in RSA_MODES {
+        match sign(mode) {
+            Ok(Some((sig, ms))) if sig == expected => {
+                println!("  0x{mode:02X} {label}: PASS, exact match ({ms:.1} ms RTT)");
+                if mode != RSA_MODE_MESSAGE {
+                    prehash_mode.get_or_insert(mode);
+                }
+            }
+            Ok(Some((_, ms))) => {
+                println!("  0x{mode:02X} {label}: MISMATCH ({ms:.1} ms RTT)");
+                failures.push(format!("{mode:02X}: signature mismatch"));
+            }
+            Ok(None) => {}
+            Err(err) => failures.push(format!("{mode:02X}: {err:#}")),
+        }
+    }
+    if !failures.is_empty() {
+        bail!("RSA signing errors: {}", failures.join("; "));
+    }
+    prehash_mode.context("No precomputed hash mode matched the host RSA-2048 signature")
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PublicKeyEvidence {
+    modulus_hex: String,
+    exponent_hex: String,
+}
+
+impl PublicKeyEvidence {
+    fn new(modulus: &[u8], exponent: &[u8]) -> Self {
+        Self {
+            modulus_hex: hex::encode_upper(modulus),
+            exponent_hex: hex::encode_upper(exponent),
+        }
+    }
+
+    fn verification_key(&self) -> Result<RsaPublicKey> {
+        let modulus = BigUint::from_bytes_be(&hex::decode(&self.modulus_hex)?);
+        let exponent = BigUint::from_bytes_be(&hex::decode(&self.exponent_hex)?);
+        if modulus.bits() != 2048 {
+            bail!(
+                "Expected 2048-bit public modulus, got {} bits",
+                modulus.bits()
+            );
+        }
+        RsaPublicKey::new(modulus, exponent).context("Invalid RSA public key")
+    }
+}
+
+fn read_generated_public_key(exp_len: usize) -> Result<PublicKeyEvidence> {
+    let mut modulus = Vec::with_capacity(RSA2048_BYTES);
+    for part in [0x01, 0x02] {
+        let resp = transmit(
+            &build_apdu(
+                CLA,
+                INS_RSA_GET_PUBKEY,
+                part,
+                0x00,
+                &[],
+                RSA_SIGNATURE_CHUNK,
+            ),
+            DEFAULT_TIMEOUT_SEC,
+        )?;
+        require_response(
+            &resp,
+            RSA_SIGNATURE_CHUNK as usize,
+            "INS_RSA_GET_PUBKEY modulus",
+        )?;
+        modulus.extend_from_slice(&resp.data);
+    }
+    let exp = transmit(
+        &build_apdu(CLA, INS_RSA_GET_PUBKEY, 0x03, 0x00, &[], exp_len as u8),
+        DEFAULT_TIMEOUT_SEC,
+    )?;
+    require_response(&exp, exp_len, "INS_RSA_GET_PUBKEY exponent")?;
+    Ok(PublicKeyEvidence::new(&modulus, &exp.data))
+}
+
+fn step_rsa_keygen(p1: u8, expected_mod_len: u16) -> Result<(f64, usize)> {
     let gen = transmit(
-        &build_apdu(CLA, INS_RSA_GEN_KEYPAIR, 0x00, 0x00, &[], None),
+        &build_apdu(CLA, INS_RSA_GEN_KEYPAIR, p1, 0x00, &[], 7),
         KEYGEN_TIMEOUT_SEC,
     )?;
-    if gen.sw != 0x9000 || gen.data.len() < 7 {
-        bail!(
-            "INS_RSA_GEN_KEYPAIR failed: SW=0x{:04X}, len={}",
-            gen.sw,
-            gen.data.len()
-        );
-    }
-    if gen.data[0] != 0 {
-        let reason = u16::from_be_bytes([gen.data[1], gen.data[2]]);
-        bail!("genKeyPair error: {}", fmt_err_tuple(gen.data[0], reason));
-    }
+    require_response(&gen, 7, "INS_RSA_GEN_KEYPAIR")?;
+    require_ok_tuple(&gen.data, "genKeyPair")?;
     let mod_len = u16::from_be_bytes([gen.data[3], gen.data[4]]);
     let exp_len = u16::from_be_bytes([gen.data[5], gen.data[6]]);
-    println!(
-        "  [PASS] genKeyPair(ALG_RSA_CRT, 2048): modLen={}B, expLen={}B, elapsed={:.1} ms ({:.2} s)",
-        mod_len,
-        exp_len,
-        gen.elapsed_ms,
-        gen.elapsed_ms / 1000.0
-    );
-
-    // Export public key (N in two 128B chunks + E)
-    let n1 = transmit(
-        &build_apdu(CLA, INS_RSA_GET_PUBKEY, 0x01, 0x00, &[], Some(0x80)),
-        DEFAULT_TIMEOUT_SEC,
-    )?;
-    let n2 = transmit(
-        &build_apdu(CLA, INS_RSA_GET_PUBKEY, 0x02, 0x00, &[], Some(0x80)),
-        DEFAULT_TIMEOUT_SEC,
-    )?;
-    let e_resp = transmit(
-        &build_apdu(CLA, INS_RSA_GET_PUBKEY, 0x03, 0x00, &[], None),
-        DEFAULT_TIMEOUT_SEC,
-    )?;
-    if n1.sw != 0x9000 || n2.sw != 0x9000 || e_resp.sw != 0x9000 {
-        bail!(
-            "INS_RSA_GET_PUBKEY failed: SW=({:04X},{:04X},{:04X})",
-            n1.sw,
-            n2.sw,
-            e_resp.sw
-        );
+    if mod_len != expected_mod_len || exp_len == 0 || exp_len > mod_len {
+        bail!("Unexpected generated key lengths: N={mod_len}, E={exp_len}");
     }
-    let mut n_bytes = Vec::with_capacity(256);
-    n_bytes.extend_from_slice(&n1.data);
-    n_bytes.extend_from_slice(&n2.data);
-    let e_bytes = e_resp.data;
     println!(
-        "  Exported pubkey: N={}B (prefix={}), E={}",
-        n_bytes.len(),
-        hex::encode_upper(&n_bytes[..8]),
-        hex::encode_upper(&e_bytes)
+        "  genKeyPair: N={mod_len}B, E={exp_len}B, {:.1} ms RTT",
+        gen.elapsed_ms
     );
+    Ok((gen.elapsed_ms, exp_len as usize))
+}
 
-    let pub_key = RsaPublicKey::new(
-        BigUint::from_bytes_be(&n_bytes),
-        BigUint::from_bytes_be(&e_bytes),
-    )
-    .context("Invalid exported RSA public key")?;
+#[derive(Debug, Serialize, Deserialize)]
+struct SlotEvidence {
+    public: PublicKeyEvidence,
+    mode: u8,
+}
 
-    let ios_msg = b"imKey-iOS-Distribution-CSR-Test-Payload-2026";
-    let ios_hash = sha256_bytes(ios_msg);
-    let payload: &[u8] = if sign_mode == 0x04 {
-        ios_msg
-    } else {
-        &ios_hash
-    };
+fn step_ios_onchip_keygen_and_sign(modes: &[u8]) -> Result<(SlotEvidence, f64, f64)> {
+    println!("\n[A4/A6] iOS on-chip RSA-2048 CRT key generation and verification");
+    let (keygen_ms, expected_exp_len) = step_rsa_keygen(0x00, RSA2048_BYTES as u16)?;
+    let public = read_generated_public_key(expected_exp_len)?;
+    let pub_key = public.verification_key()?;
+    let message = b"imKey-iOS-Distribution-CSR-Test-Payload-2026";
+    let digest = sha256_bytes(message);
+    for &mode in modes {
+        if let Some((sig, ms)) = rsa_sign_on_card(
+            mode,
+            KEY_SLOT_GENERATED,
+            rsa_mode_payload(mode, message, &digest),
+        )? {
+            pub_key
+                .verify(PaddingScheme::new_pkcs1v15_sign::<Sha256>(), &digest, &sig)
+                .with_context(|| format!("Mode 0x{mode:02X}: host RSA verification failed"))?;
+            println!("  Mode 0x{mode:02X}: verified with exported public key ({ms:.1} ms RTT)");
+            return Ok((SlotEvidence { public, mode }, keygen_ms, ms));
+        }
+    }
+    bail!("No signing mode verified with the generated public key")
+}
 
-    let (outcome, sign_ms) = rsa_sign_on_card(sign_mode, KEY_SLOT_GENERATED, payload)?;
-    let sig = outcome
-        .map_err(|e| anyhow!("On-chip key sign failed (mode 0x{:02X}): {}", sign_mode, e))?;
-    pub_key
-        .verify(
-            PaddingScheme::new_pkcs1v15_sign::<Sha256>(),
-            &ios_hash,
-            &sig,
-        )
-        .context("Host verification of on-chip RSA-2048 signature FAILED")?;
-    println!(
-        "  [PASS] Host verified on-chip RSA-2048 signature (mode 0x{:02X}, {:.1} ms)",
-        sign_mode, sign_ms
-    );
-
-    Ok((gen.elapsed_ms, sign_ms))
+fn ios_sign_modes(prehash_mode: Option<u8>) -> Result<Vec<u8>> {
+    if let Ok(value) = env::var("IMKEY_RSA_SIGN_MODE") {
+        let mode = u8::from_str_radix(&value, 16).context("Invalid IMKEY_RSA_SIGN_MODE")?;
+        if !RSA_MODES.iter().any(|(supported, _)| *supported == mode) {
+            bail!("Invalid IMKEY_RSA_SIGN_MODE: {value}");
+        }
+        return Ok(vec![mode]);
+    }
+    let mut modes = vec![RSA_MODE_MESSAGE];
+    if let Some(mode) = prehash_mode {
+        modes.push(mode);
+    }
+    for (mode, _) in RSA_MODES {
+        if !modes.contains(&mode) {
+            modes.push(mode);
+        }
+    }
+    Ok(modes)
 }
 
 fn step_webauthn_p256_verify() -> Result<f64> {
@@ -820,10 +877,14 @@ fn step_webauthn_p256_verify() -> Result<f64> {
     );
 
     let set_r = transmit(
-        &build_apdu(CLA, INS_P256_SET_PUBKEY, 0x00, 0x00, &vec.pub_w_65, None),
+        &build_apdu(CLA, INS_P256_SET_PUBKEY, 0x00, 0x00, &vec.pub_w_65, 4),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if set_r.sw != 0x9000 || set_r.data.len() < 4 || set_r.data[0] != 0 || set_r.data[3] != 1 {
+    if set_r.sw != 0x9000
+        || set_r.data.len() != 4
+        || apdu_tuple(&set_r.data) != (0, 0)
+        || set_r.data[3] != 1
+    {
         bail!(
             "INS_P256_SET_PUBKEY failed: SW=0x{:04X}, data={}",
             set_r.sw,
@@ -834,10 +895,14 @@ fn step_webauthn_p256_verify() -> Result<f64> {
     // 1. Single-shot: authenticatorData || SHA-256(clientDataJSON)
     let single_payload = build_msg_sig_payload(&vec.signed_data, &vec.der_sig);
     let v_ok = transmit(
-        &build_apdu(CLA, INS_P256_VERIFY, 0x00, 0x00, &single_payload, None),
+        &build_apdu(CLA, INS_P256_VERIFY, 0x00, 0x00, &single_payload, 4),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if v_ok.sw != 0x9000 || v_ok.data.len() < 4 || v_ok.data[0] != 0 || v_ok.data[3] != 1 {
+    if v_ok.sw != 0x9000
+        || v_ok.data.len() != 4
+        || apdu_tuple(&v_ok.data) != (0, 0)
+        || v_ok.data[3] != 1
+    {
         bail!(
             "P-256 single-shot valid verify FAILED: SW=0x{:04X}, data={}",
             v_ok.sw,
@@ -851,22 +916,29 @@ fn step_webauthn_p256_verify() -> Result<f64> {
 
     // 2. Streaming: authData -> SHA-256(clientDataJSON) + derSig
     let s1 = transmit(
-        &build_apdu(CLA, INS_P256_VERIFY, 0x01, 0x00, &vec.auth_data, None),
+        &build_apdu(CLA, INS_P256_VERIFY, 0x01, 0x00, &vec.auth_data[..32], 3),
         DEFAULT_TIMEOUT_SEC,
     )?;
+    require_response(&s1, 3, "P-256 stream init")?;
+    require_ok_tuple(&s1.data, "P-256 stream init")?;
+    let update = transmit(
+        &build_apdu(CLA, INS_P256_VERIFY, 0x02, 0x00, &vec.auth_data[32..], 3),
+        DEFAULT_TIMEOUT_SEC,
+    )?;
+    require_response(&update, 3, "P-256 stream update")?;
+    require_ok_tuple(&update.data, "P-256 stream update")?;
     let client_hash = sha256_bytes(&vec.client_data_json);
     let tail_payload = build_msg_sig_payload(&client_hash, &vec.der_sig);
     let s2 = transmit(
-        &build_apdu(CLA, INS_P256_VERIFY, 0x03, 0x00, &tail_payload, None),
+        &build_apdu(CLA, INS_P256_VERIFY, 0x03, 0x00, &tail_payload, 4),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if s1.sw != 0x9000 || s2.sw != 0x9000 || s2.data.len() < 4 || s2.data[0] != 0 || s2.data[3] != 1
-    {
+    if s2.sw != 0x9000 || s2.data.len() != 4 || apdu_tuple(&s2.data) != (0, 0) || s2.data[3] != 1 {
         bail!("P-256 streaming valid verify FAILED");
     }
     println!(
         "  [PASS] Streaming WebAuthn verify (valid): ok=1 ({:.1} ms)",
-        s1.elapsed_ms + s2.elapsed_ms
+        s1.elapsed_ms + update.elapsed_ms + s2.elapsed_ms
     );
 
     // 3. On-card SHA-256(clientDataJSON) WebAuthn raw mode
@@ -878,10 +950,14 @@ fn step_webauthn_p256_verify() -> Result<f64> {
     raw_wa.push(vec.der_sig.len() as u8);
     raw_wa.extend_from_slice(&vec.der_sig);
     let v_raw = transmit(
-        &build_apdu(CLA, INS_P256_VERIFY, 0x10, 0x00, &raw_wa, None),
+        &build_apdu(CLA, INS_P256_VERIFY, 0x10, 0x00, &raw_wa, 4),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if v_raw.sw != 0x9000 || v_raw.data.len() < 4 || v_raw.data[0] != 0 || v_raw.data[3] != 1 {
+    if v_raw.sw != 0x9000
+        || v_raw.data.len() != 4
+        || apdu_tuple(&v_raw.data) != (0, 0)
+        || v_raw.data[3] != 1
+    {
         bail!(
             "P-256 on-card SHA-256(clientDataJSON) verify FAILED: SW=0x{:04X}, data={}",
             v_raw.sw,
@@ -898,10 +974,14 @@ fn step_webauthn_p256_verify() -> Result<f64> {
     bad_msg[0] ^= 0x01;
     let bad_payload = build_msg_sig_payload(&bad_msg, &vec.der_sig);
     let v_bad = transmit(
-        &build_apdu(CLA, INS_P256_VERIFY, 0x00, 0x00, &bad_payload, None),
+        &build_apdu(CLA, INS_P256_VERIFY, 0x00, 0x00, &bad_payload, 4),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if v_bad.sw != 0x9000 || v_bad.data.len() < 4 || v_bad.data[0] != 0 || v_bad.data[3] != 0 {
+    if v_bad.sw != 0x9000
+        || v_bad.data.len() != 4
+        || apdu_tuple(&v_bad.data) != (0, 0)
+        || v_bad.data[3] != 0
+    {
         bail!(
             "P-256 negative test (tampered msg) FAILED: expected ok=0, got {}",
             hex::encode_upper(&v_bad.data)
@@ -915,10 +995,14 @@ fn step_webauthn_p256_verify() -> Result<f64> {
     bad_sig[last] ^= 0x01;
     let bad_sig_payload = build_msg_sig_payload(&vec.signed_data, &bad_sig);
     let v_bad2 = transmit(
-        &build_apdu(CLA, INS_P256_VERIFY, 0x00, 0x00, &bad_sig_payload, None),
+        &build_apdu(CLA, INS_P256_VERIFY, 0x00, 0x00, &bad_sig_payload, 4),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if v_bad2.sw != 0x9000 || v_bad2.data.len() < 4 || v_bad2.data[0] != 0 || v_bad2.data[3] != 0 {
+    if v_bad2.sw != 0x9000
+        || v_bad2.data.len() != 4
+        || apdu_tuple(&v_bad2.data) != (0, 0)
+        || v_bad2.data[3] != 0
+    {
         bail!(
             "P-256 negative test (tampered sig) FAILED: expected ok=0, got {}",
             hex::encode_upper(&v_bad2.data)
@@ -929,34 +1013,138 @@ fn step_webauthn_p256_verify() -> Result<f64> {
     Ok(v_ok.elapsed_ms)
 }
 
-fn step_probe_personalize_readonly() -> Result<i32> {
-    println!("\n=== [Storage] CoinManager.PersonalizeData Read-Only Capacity Probe ===");
+const PERSONALIZE_PROBE_OFFSETS: [u16; 16] = [
+    0, 64, 74, 127, 128, 255, 256, 383, 511, 512, 639, 640, 767, 768, 1023, 1024,
+];
+const PERSONALIZE_RSA_RANGES: [(u16, u16); 3] = [(75, 256), (331, 256), (587, 128)];
+
+fn step_probe_personalize_readonly() -> Result<bool> {
+    println!("\n[Storage] CoinManager.PersonalizeData read-only probe");
     let resp = transmit(
-        &build_apdu(CLA, INS_PROBE_SECURE_AREA, 0x00, 0x00, &[], None),
+        &build_apdu(CLA, INS_PROBE_SECURE_AREA, 0x00, 0x00, &[], 80),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    if resp.sw != 0x9000 || resp.data.len() % 5 != 0 {
-        bail!(
-            "INS_PROBE_SECURE_AREA failed: SW=0x{:04X}, len={}",
-            resp.sw,
-            resp.data.len()
+    require_response(&resp, 80, "INS_PROBE_SECURE_AREA offsets")?;
+    for (expected, chunk) in PERSONALIZE_PROBE_OFFSETS
+        .iter()
+        .copied()
+        .zip(resp.data.chunks_exact(5))
+    {
+        let off = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if off != expected {
+            bail!("PersonalizeData probe: expected offset {expected}, got {off}");
+        }
+        let (err_type, reason) = apdu_tuple(&chunk[2..]);
+        println!("  offset={off:4}: {}", fmt_err_tuple(err_type, reason));
+    }
+    let mut all_readable = true;
+    for (offset, len) in PERSONALIZE_RSA_RANGES {
+        let [off_hi, off_lo] = offset.to_be_bytes();
+        let [len_hi, len_lo] = len.to_be_bytes();
+        let range = transmit(
+            &build_apdu(
+                CLA,
+                INS_PROBE_SECURE_AREA,
+                0x01,
+                0x00,
+                &[off_hi, off_lo, len_hi, len_lo],
+                3,
+            ),
+            DEFAULT_TIMEOUT_SEC,
+        )?;
+        require_response(&range, 3, "INS_PROBE_SECURE_AREA range")?;
+        let (err_type, reason) = apdu_tuple(&range.data);
+        all_readable &= (err_type, reason) == (0, 0);
+        println!(
+            "  range={offset}..={}: {}",
+            offset + len - 1,
+            fmt_err_tuple(err_type, reason)
         );
     }
-    let mut max_ok: i32 = -1;
-    for chunk in resp.data.chunks_exact(5) {
-        let off = u16::from_be_bytes([chunk[0], chunk[1]]);
-        let et = chunk[2];
-        let reason = u16::from_be_bytes([chunk[3], chunk[4]]);
-        println!("  offset={:4} : {}", off, fmt_err_tuple(et, reason));
-        if et == 0 {
-            max_ok = off as i32;
-        }
+    Ok(all_readable)
+}
+
+fn increment_counter(previous: u32) -> Result<u32> {
+    let expected = previous
+        .checked_add(1)
+        .context("Counter already at u32::MAX")?;
+    let resp = transmit(
+        &build_apdu(CLA, INS_COUNTER_INC, 0x00, 0x00, &[], 4),
+        DEFAULT_TIMEOUT_SEC,
+    )?;
+    require_response(&resp, 4, "INS_COUNTER_INC")?;
+    let actual = u32::from_be_bytes(resp.data.as_slice().try_into()?);
+    if actual != expected {
+        bail!("Counter: expected {expected} after {previous}, got {actual}");
     }
-    println!(
-        "  [SUMMARY] Max readable PersonalizeData offset probed = {} (RSA-2048 CRT requires >= 640 bytes)",
-        max_ok
-    );
-    Ok(max_ok)
+    let readback = step_get_info()?.counter;
+    if readback != actual {
+        bail!("Counter readback: expected {actual}, got {readback}");
+    }
+    Ok(actual)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistenceSnapshot {
+    aid: String,
+    version: String,
+    imported: SlotEvidence,
+    generated: SlotEvidence,
+    counter: u32,
+}
+
+fn snapshot_path() -> PathBuf {
+    env::var_os("IMKEY_RSA_SNAPSHOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("rsa2048-persistence.json"))
+}
+
+fn write_snapshot(path: &Path, snapshot: &PersistenceSnapshot) -> Result<()> {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let mut name = path
+        .file_name()
+        .context("Snapshot path has no file name")?
+        .to_os_string();
+    name.push(format!(".{}.{}.tmp", std::process::id(), stamp));
+    let temp = path.with_file_name(name);
+    let raw = serde_json::to_vec_pretty(snapshot)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = file.write_all(&raw).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result.with_context(|| format!("Cannot publish snapshot {}", path.display()))
+}
+
+fn verify_persistence_signature(slot: u8, evidence: &SlotEvidence) -> Result<()> {
+    if !RSA_MODES.iter().any(|(mode, _)| *mode == evidence.mode)
+        || (slot == KEY_SLOT_IMPORTED && evidence.mode == RSA_MODE_MESSAGE)
+    {
+        bail!(
+            "Snapshot contains invalid signing mode 0x{:02X}",
+            evidence.mode
+        );
+    }
+    let mut challenge = [0u8; 32];
+    OsRng
+        .try_fill_bytes(&mut challenge)
+        .context("Cannot generate post-reset challenge")?;
+    let digest = sha256_bytes(&challenge);
+    let payload = rsa_mode_payload(evidence.mode, &challenge, &digest);
+    let (sig, ms) = rsa_sign_on_card(evidence.mode, slot, payload)?
+        .context("Mode saved in the snapshot was rejected after reset")?;
+    evidence
+        .public
+        .verification_key()?
+        .verify(PaddingScheme::new_pkcs1v15_sign::<Sha256>(), &digest, &sig)
+        .context("Signature failed verification with the pre-power-cycle public key")?;
+    println!("  Slot {slot}: verified with pre-power-cycle public key ({ms:.1} ms RTT)");
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -1012,254 +1200,386 @@ fn test_offline_rsa2048_crt_and_apdu_codec() {
         0x04,
         0x00,
         &hex::decode(DEFAULT_RSA_VERIFY_AID).unwrap(),
-        None,
+        6,
     );
-    assert_eq!(select_hex, "00A4040005695F727361");
-    let import_p_hex = build_apdu(CLA, INS_RSA_IMPORT_CRT, 0x01, 0x00, &mat.p, None);
-    assert_eq!(import_p_hex.len(), (5 + 128) * 2);
+    assert_eq!(select_hex, "00A4040005695F72736106");
+    let import_p_hex = build_apdu(CLA, INS_RSA_IMPORT_CRT, 0x01, 0x00, &mat.p, 4);
+    assert_eq!(import_p_hex.len(), (6 + 128) * 2);
+}
+
+#[test]
+fn test_offline_android_acceptance_requires_prehash_and_rejects_wrong_signatures() {
+    let expected = [1; RSA2048_BYTES];
+    let pass = |mode| {
+        Some((
+            if mode == 2 {
+                expected
+            } else {
+                [2; RSA2048_BYTES]
+            }
+            .to_vec(),
+            1.0,
+        ))
+    };
+
+    let working = check_android_signatures(&expected, |mode| {
+        Ok(if mode == 2 { pass(mode) } else { None })
+    });
+    assert_eq!(working.unwrap(), 2);
+    let baseline_only = check_android_signatures(&expected, |mode| {
+        Ok((mode == RSA_MODE_MESSAGE).then(|| (expected.to_vec(), 1.0)))
+    });
+    assert!(baseline_only
+        .unwrap_err()
+        .to_string()
+        .contains("No precomputed hash mode"));
+
+    let wrong = check_android_signatures(&expected, |mode| {
+        Ok(if mode == 2 || mode == 6 {
+            pass(mode)
+        } else {
+            None
+        })
+    });
+    assert!(wrong
+        .unwrap_err()
+        .to_string()
+        .contains("06: signature mismatch"));
+}
+
+#[test]
+fn test_offline_fixed_p256_signature_with_openssl_if_available() {
+    match Command::new("openssl").arg("version").output() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!("OpenSSL CLI unavailable; skipped independent P-256 verification");
+            return;
+        }
+        result => assert!(result.expect("OpenSSL version failed").status.success()),
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = env::temp_dir().join(format!("imkey-p256-vector-{}-{stamp}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let results = (|| -> Result<(bool, bool)> {
+        let vector = fixed_webauthn_p256_vector()?;
+        // DER SubjectPublicKeyInfo for id-ecPublicKey / prime256v1 and its uncompressed point.
+        let mut spki = hex::decode("3059301306072A8648CE3D020106082A8648CE3D030107034200")?;
+        spki.extend_from_slice(&vector.pub_w_65);
+        let public_key = dir.join("public.der");
+        let signature = dir.join("signature.der");
+        let message = dir.join("message.bin");
+        fs::write(&public_key, spki)?;
+        fs::write(&signature, vector.der_sig)?;
+        let verify = |data: &[u8]| -> Result<bool> {
+            fs::write(&message, data)?;
+            let result = Command::new("openssl")
+                .args(["dgst", "-sha256", "-keyform", "DER", "-verify"])
+                .arg(&public_key)
+                .arg("-signature")
+                .arg(&signature)
+                .arg(&message)
+                .output()?;
+            Ok(result.status.success())
+        };
+        let mut altered = vector.signed_data.clone();
+        altered[0] ^= 1;
+        Ok((verify(&vector.signed_data)?, verify(&altered)?))
+    })();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(results.unwrap(), (true, false));
+}
+
+#[test]
+fn test_offline_persistence_snapshot_and_validation() {
+    assert_eq!(
+        rsa_mode_payload(RSA_MODE_MESSAGE, b"original", &[0xA5; 32]),
+        b"original"
+    );
+    assert_eq!(
+        rsa_mode_payload(0x06, b"original", &[0xA5; 32]),
+        &[0xA5; 32]
+    );
+    assert!(require_rsa2048_capability(&[(1, 0, 0)]).is_ok());
+    assert!(require_rsa2048_capability(&[(1, 1, 3)]).is_err());
+    assert!(require_rsa2048_capability(&[(4, 0, 0)]).is_err());
+    assert!(require_ok_tuple(&[0, 1, 0], "capability").is_err());
+    assert!(require_response(
+        &ApduResp {
+            data: vec![],
+            sw: 0x9000,
+            elapsed_ms: 0.0
+        },
+        4,
+        "short response"
+    )
+    .is_err());
+    let evidence = || SlotEvidence {
+        public: PublicKeyEvidence::new(&[0xA5; RSA2048_BYTES], &[1, 0, 1]),
+        mode: 0x06,
+    };
+    let mut snapshot = PersistenceSnapshot {
+        aid: DEFAULT_RSA_VERIFY_AID.to_string(),
+        version: REQUIRED_APPLET_VERSION.to_string(),
+        imported: evidence(),
+        generated: evidence(),
+        counter: 42,
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = env::temp_dir().join(format!(
+        "imkey-snapshot-{}-{stamp}.json",
+        std::process::id()
+    ));
+    write_snapshot(&path, &snapshot).unwrap();
+    snapshot.counter = 43;
+    write_snapshot(&path, &snapshot).unwrap();
+    let raw = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let decoded: PersistenceSnapshot = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(decoded.imported.public, snapshot.imported.public);
+    assert_eq!(decoded.generated.mode, 0x06);
+    assert_eq!(decoded.counter, 43);
+    assert!(decoded.imported.public.verification_key().is_ok());
+    assert!(PublicKeyEvidence::new(&[0xA5; 128], &[1, 0, 1])
+        .verification_key()
+        .is_err());
 }
 
 // -----------------------------------------------------------------------------
-// Physical imKey Pro device tests (run with `-- --ignored --nocapture`)
+// Physical imKey Pro device tests (run with an exact filter and `--ignored`).
 // -----------------------------------------------------------------------------
 
 #[test]
 #[ignore = "requires physical imKey Pro with RsaVerifyApplet installed"]
 fn test_device_01_select_and_info() {
-    let ver = select_verify_applet().expect("SELECT failed");
-    println!(
-        "[PASS] SELECT RsaVerifyApplet ({}) -> version={}",
-        target_aid(),
-        ver
-    );
-    let info = step_get_info().expect("GET_INFO failed");
-    print_info("Initial", &info);
+    let _card = lock_card_for_test();
+    select_verify_applet().expect("SELECT failed");
+    print_info("Initial", &step_get_info().expect("GET_INFO failed"));
 }
 
 #[test]
 #[ignore = "requires physical imKey Pro with RsaVerifyApplet installed"]
 fn test_device_02_probe_capabilities() {
+    let _card = lock_card_for_test();
     select_verify_applet().expect("SELECT failed");
-    let caps = step_probe_caps().expect("PROBE_CAPS failed");
-    let rsa2048_crt = caps
-        .iter()
-        .find(|(id, _, _)| *id == 0x01)
-        .expect("Missing cap 0x01");
-    assert_eq!(
-        rsa2048_crt.1,
-        0x00,
-        "A1 FAILED: KeyBuilder.TYPE_RSA_CRT_PRIVATE (2048) returned {}",
-        fmt_err_tuple(rsa2048_crt.1, rsa2048_crt.2)
-    );
+    require_rsa2048_capability(&step_probe_caps().expect("PROBE_CAPS failed")).expect("A1 failed");
 }
 
 #[test]
 #[ignore = "requires physical imKey Pro with RsaVerifyApplet installed"]
 fn test_device_03_android_import_and_sign() {
+    let _card = lock_card_for_test();
     select_verify_applet().expect("SELECT failed");
-    let (working_mode, _) = step_android_import_and_sign().expect("Android import/sign failed");
-    assert!(
-        working_mode.is_some(),
-        "A3 FAILED: None of the pre-computed hash RSA signing modes (0x01/0x02/0x03) succeeded!"
-    );
+    let mat = step_android_import().expect("A2 failed");
+    step_android_sign(&mat).expect("A3 failed");
 }
 
 #[test]
 #[ignore = "requires physical imKey Pro with RsaVerifyApplet installed"]
 fn test_device_04_ios_onchip_keygen_and_sign() {
+    let _card = lock_card_for_test();
     select_verify_applet().expect("SELECT failed");
-    // Defaults to mode 0x01 (ALG_RSA_NOPAD + MODE_ENCRYPT); override via IMKEY_RSA_SIGN_MODE=02 or 03 if needed
-    let mode = env::var("IMKEY_RSA_SIGN_MODE")
-        .ok()
-        .and_then(|s| u8::from_str_radix(&s, 16).ok())
-        .unwrap_or(0x01);
-    step_ios_onchip_keygen_and_sign(mode).expect("iOS on-chip keygen/sign failed");
+    let modes = ios_sign_modes(None).expect("Invalid RSA signing mode");
+    step_ios_onchip_keygen_and_sign(&modes).expect("A4 failed");
 }
 
 #[test]
 #[ignore = "requires physical imKey Pro with RsaVerifyApplet installed"]
 fn test_device_05_webauthn_p256_verify() {
+    let _card = lock_card_for_test();
     select_verify_applet().expect("SELECT failed");
-    step_webauthn_p256_verify().expect("WebAuthn P-256 verification failed");
+    step_webauthn_p256_verify().expect("A5 failed");
 }
 
 #[test]
 #[ignore = "requires physical imKey Pro with RsaVerifyApplet installed"]
 fn test_device_06_probe_personalize_area_readonly() {
+    let _card = lock_card_for_test();
     select_verify_applet().expect("SELECT failed");
-    step_probe_personalize_readonly().expect("PersonalizeData read-only probe failed");
-}
-
-#[test]
-#[ignore = "BLANK TEST CARD ONLY: writes, verifies, and restores PersonalizeData"]
-fn test_device_07_probe_personalize_area_write_restore() {
-    select_verify_applet().expect("SELECT failed");
-    let offset: u16 = env::var("IMKEY_PROBE_OFFSET")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(128);
-    let len: u8 = env::var("IMKEY_PROBE_LEN")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(32);
-
-    let mut req = Vec::with_capacity(7);
-    req.extend_from_slice(b"RSAT");
-    req.extend_from_slice(&offset.to_be_bytes());
-    req.push(len);
-
-    let resp = transmit(
-        &build_apdu(CLA, INS_PROBE_SECURE_AREA, 0x02, 0x00, &req, None),
-        DEFAULT_TIMEOUT_SEC,
-    )
-    .expect("Write-restore probe APDU failed");
-    println!(
-        "[WRITE-RESTORE] offset={}, len={} -> SW=0x{:04X}, data={}",
-        offset,
-        len,
-        resp.sw,
-        hex::encode_upper(&resp.data)
-    );
-    if resp.sw == 0x9000 && resp.data.len() >= 4 {
-        let et = resp.data[0];
-        let reason = u16::from_be_bytes([resp.data[1], resp.data[2]]);
+    if step_probe_personalize_readonly().expect("PersonalizeData response invalid") {
         println!(
-            "  Result: {}, readback_match={}",
-            fmt_err_tuple(et, reason),
-            resp.data[3]
+            "All ranges 75..=714 report readable; allocation and write permissions are unverified"
         );
+    } else {
+        println!("INCONCLUSIVE: one or more ranges in 75..=714 are not confirmed readable");
     }
 }
 
 #[test]
-#[ignore = "Run AFTER unplugging & replugging physical imKey Pro to verify EEPROM persistence"]
+#[ignore = "optional RSA-4096 key generation on a physical test device"]
+fn test_device_07_probe_rsa4096_keygen() {
+    let _card = lock_card_for_test();
+    select_verify_applet().expect("SELECT failed");
+    step_rsa_keygen(0x02, 512).expect("RSA-4096 genKeyPair did not succeed");
+}
+
+#[test]
+#[ignore = "run only after capturing a snapshot and unplugging and reconnecting the test device"]
 fn test_device_08_post_reset_persistence() {
+    let _card = lock_card_for_test();
+    let path = snapshot_path();
+    let raw = fs::read(&path).unwrap_or_else(|err| panic!("Cannot read {}: {err}", path.display()));
+    let snapshot: PersistenceSnapshot =
+        serde_json::from_slice(&raw).expect("Invalid reset snapshot");
+    assert!(
+        snapshot.aid.eq_ignore_ascii_case(&target_aid()),
+        "Snapshot AID mismatch"
+    );
+    assert_eq!(
+        snapshot.version, REQUIRED_APPLET_VERSION,
+        "Snapshot applet version mismatch"
+    );
     select_verify_applet().expect("SELECT failed");
     let info = step_get_info().expect("GET_INFO failed");
-    print_info("Post-Reset", &info);
-    assert_ne!(
-        info.flags & 0x01,
-        0,
-        "Imported RSA-2048 CRT key did NOT persist across power cycle!"
+    print_info("Post-reset", &info);
+    assert_eq!(
+        info.last_out_len, 0,
+        "Transient signature buffer retained state across reset"
     );
-    assert_ne!(
-        info.flags & 0x02,
-        0,
-        "On-chip generated RSA-2048 CRT key did NOT persist across power cycle!"
+    assert_eq!(
+        info.counter, snapshot.counter,
+        "Counter changed across reset"
     );
-
-    let mode = env::var("IMKEY_RSA_SIGN_MODE")
-        .ok()
-        .and_then(|s| u8::from_str_radix(&s, 16).ok())
-        .unwrap_or(0x01);
-    let hash = sha256_bytes(b"post-power-cycle-persistence-check");
-    for (slot, label) in [
-        (KEY_SLOT_IMPORTED, "Imported RSA-2048"),
-        (KEY_SLOT_GENERATED, "On-chip RSA-2048"),
-    ] {
-        let (res, ms) = rsa_sign_on_card(mode, slot, &hash).expect("APDU failed");
-        let sig = res.unwrap_or_else(|e| panic!("Post-reset sign failed for {}: {}", label, e));
-        assert_eq!(sig.len(), 256);
-        println!(
-            "[PASS] Post-reset {} signed 256B cleanly ({:.1} ms)",
-            label, ms
-        );
-    }
-
-    let c_resp = transmit(
-        &build_apdu(CLA, INS_COUNTER_INC, 0x00, 0x00, &[], None),
-        DEFAULT_TIMEOUT_SEC,
-    )
-    .expect("COUNTER_INC failed");
-    assert_eq!(c_resp.sw, 0x9000);
-    let new_cnt = u32::from_be_bytes([
-        c_resp.data[0],
-        c_resp.data[1],
-        c_resp.data[2],
-        c_resp.data[3],
-    ]);
-    assert_eq!(new_cnt, info.counter + 1);
+    assert_eq!(
+        info.flags & 0x03,
+        0x03,
+        "RSA slots lost initialization across reset"
+    );
+    let generated = read_generated_public_key(snapshot.generated.public.exponent_hex.len() / 2)
+        .expect("Post-reset public key readback failed");
+    assert_eq!(
+        generated, snapshot.generated.public,
+        "Generated public key changed across reset"
+    );
+    verify_persistence_signature(KEY_SLOT_IMPORTED, &snapshot.imported)
+        .expect("Imported RSA key did not persist");
+    verify_persistence_signature(KEY_SLOT_GENERATED, &snapshot.generated)
+        .expect("Generated RSA key did not persist");
+    let counter = increment_counter(info.counter).expect("Post-reset counter increment failed");
     println!(
-        "[PASS] Post-reset monotonic counter incremented: {} -> {}",
-        info.counter, new_cnt
+        "[PASS] Counter persisted at {} and advanced to {counter}",
+        snapshot.counter
     );
+}
+
+fn required_result<T>(label: &str, result: &Result<T>) -> bool {
+    match result {
+        Ok(_) => {
+            println!("| {label} | PASS |");
+            true
+        }
+        Err(err) => {
+            println!("| {label} | FAIL: {err:#} |");
+            false
+        }
+    }
 }
 
 #[test]
 #[ignore = "requires physical imKey Pro with RsaVerifyApplet installed"]
 fn test_device_run_all() {
-    let ver = select_verify_applet().expect("SELECT failed");
-    println!(
-        "[PASS] SELECT RsaVerifyApplet ({}) -> version={}",
-        target_aid(),
-        ver
-    );
-
-    let info_before = step_get_info().expect("GET_INFO before failed");
-    print_info("Before", &info_before);
-
-    let caps = step_probe_caps().expect("PROBE_CAPS failed");
-    let (working_mode, sign_summary) =
-        step_android_import_and_sign().expect("Android sign flow failed");
-    let ios_mode = working_mode.unwrap_or(0x01);
-    let (keygen_ms, ios_sign_ms) =
-        step_ios_onchip_keygen_and_sign(ios_mode).expect("iOS keygen flow failed");
-    let p256_ms = step_webauthn_p256_verify().expect("P-256 verify flow failed");
-    let max_pers_off = step_probe_personalize_readonly().expect("PersonalizeData probe failed");
-
-    let c_resp = transmit(
-        &build_apdu(CLA, INS_COUNTER_INC, 0x00, 0x00, &[], None),
-        DEFAULT_TIMEOUT_SEC,
-    )
-    .expect("COUNTER_INC failed");
-    let counter_val = if c_resp.sw == 0x9000 && c_resp.data.len() == 4 {
-        u32::from_be_bytes([
-            c_resp.data[0],
-            c_resp.data[1],
-            c_resp.data[2],
-            c_resp.data[3],
-        ])
-    } else {
-        0
-    };
-    let info_after = step_get_info().expect("GET_INFO after failed");
-    print_info("After", &info_after);
-
-    let cap_status = |id: u8| -> String {
-        caps.iter()
-            .find(|(c, _, _)| *c == id)
-            .map(|(_, et, rsn)| fmt_err_tuple(*et, *rsn))
-            .unwrap_or_else(|| "N/A".to_string())
-    };
-
-    println!("\n================ Issue #31 Markdown Verification Report ================");
-    println!("| 项目 | 结果 | 耗时 / 备注 |");
-    println!("| --- | --- | --- |");
-    println!(
-        "| A1: RSA-2048 CRT 私钥 (`TYPE_RSA_CRT_PRIVATE 2048`) | {} | — |",
-        cap_status(0x01)
-    );
-    println!(
-        "| A1: RSA-4096 CRT 探测 (`TYPE_RSA_CRT_PRIVATE 4096`) | {} | — |",
-        cap_status(0x04)
-    );
-    println!(
-        "| A2: 外部 RSA-2048 CRT 导入 (`setP/Q/DP1/DQ1/PQ`) | PASS | 5 x 128B 导入并初始化成功 |"
-    );
-    for (mode, label, st, ms) in &sign_summary {
-        println!(
-            "| A3: 签名 Mode `0x{:02X}` ({}) | {} | {:.1} ms |",
-            mode, label, st, ms
-        );
+    let _card = lock_card_for_test();
+    select_verify_applet().expect("SELECT failed");
+    let before = step_get_info();
+    if let Ok(info) = &before {
+        print_info("Before", info);
     }
-    println!("| A4: 片内生成 RSA-2048 CRT (`KeyPair.genKeyPair`) | PASS | 生成 {:.1} ms / 签名 {:.1} ms |", keygen_ms, ios_sign_ms);
-    println!(
-        "| A5: WebAuthn ECDSA P-256 外部验签 | PASS | 单包 {:.1} ms (含正反例与片内 SHA-256) |",
-        p256_ms
+
+    let a1 = step_probe_caps().and_then(|caps| require_rsa2048_capability(&caps));
+    let a2 = step_android_import();
+    let a3 = match &a2 {
+        Ok(mat) => step_android_sign(mat),
+        Err(_) => Err(anyhow!("Blocked by RSA CRT import")),
+    };
+    let a4 = ios_sign_modes(a3.as_ref().ok().copied())
+        .and_then(|modes| step_ios_onchip_keygen_and_sign(&modes));
+    let a5 = step_webauthn_p256_verify();
+    let storage = step_probe_personalize_readonly();
+    let counter = match &before {
+        Ok(info) => increment_counter(info.counter),
+        Err(err) => Err(anyhow!("Initial GET_INFO failed: {err:#}")),
+    };
+
+    let after = step_get_info().and_then(|info| {
+        print_info("After", &info);
+        if let Ok(start) = &before {
+            println!("  Free memory before -> after: persistent {} -> {} B, reset {} -> {} B, deselect {} -> {} B; flags {:02X} -> {:02X}",
+                start.mem_persistent, info.mem_persistent,
+                start.mem_reset, info.mem_reset,
+                start.mem_deselect, info.mem_deselect,
+                start.flags, info.flags);
+        }
+        if info.flags & 0x07 != 0x07 {
+            bail!("Expected both RSA keys and P-256 key initialized, got flags {:02X}", info.flags);
+        }
+        if let Ok(value) = &counter {
+            if info.counter != *value {
+                bail!("Final counter {}, expected {value}", info.counter);
+            }
+        }
+        Ok(info)
+    });
+
+    println!("\n| Issue #31 | Result |");
+    println!("| --- | --- |");
+    let pass = required_result("A1 RSA-2048 CRT KeyBuilder", &a1)
+        & required_result("A2 RSA-2048 CRT external import", &a2)
+        & required_result("A3 RSA-2048 PKCS#1 v1.5 precomputed-hash signing", &a3)
+        & required_result(
+            "A4 RSA-2048 on-card key generation and independent verification",
+            &a4,
+        )
+        & required_result(
+            "A5 P-256 WebAuthn positive and negative signature checks",
+            &a5,
+        )
+        & required_result(
+            "Persistent counter write/readback before power cycle",
+            &counter,
+        )
+        & required_result("Final initialization flags and counter", &after);
+    if let (Ok((_, keygen_ms, sign_ms)), Ok(p256_ms)) = (&a4, &a5) {
+        println!("| A6 APDU RTT | RSA keygen {keygen_ms:.1} ms / RSA signing {sign_ms:.1} ms / P-256 {p256_ms:.1} ms. All successful imported RSA modes logged above. |");
+    } else {
+        println!("| A6 APDU RTT | Incomplete. Available timings logged above. |");
+    }
+    let storage_response_valid = match storage {
+        Ok(true) => {
+            println!("| PersonalizeData 75..=714 | Readable; free allocation and write permission unverified |");
+            true
+        }
+        Ok(false) => {
+            println!("| PersonalizeData 75..=714 | Inconclusive; one or more ranges not confirmed readable |");
+            true
+        }
+        Err(err) => {
+            println!("| PersonalizeData 75..=714 | Invalid probe response: {err:#} |");
+            false
+        }
+    };
+    assert!(
+        pass && storage_response_valid,
+        "Issue #31 checks did not pass; power-cycle snapshot was not updated"
     );
-    println!("| 存储: `CoinManager.PersonalizeData` 只读边界 | max_offset={} | RSA-2048 CRT 需 >= 640B |", max_pers_off);
-    println!("| 存储: EEPROM 剩余 / RAM 剩余 / 单调计数器 | counter={} | Persistent={}B, ResetRAM={}B, DeselectRAM={}B |",
-        counter_val, info_after.mem_persistent, info_after.mem_reset, info_after.mem_deselect);
-    println!("========================================================================\n");
-    println!("下一步：请拔插设备完全断电重连，执行 `test_device_08_post_reset_persistence` 验证掉电持久化。");
+
+    let imported = a2.expect("A2 failed");
+    let snapshot = PersistenceSnapshot {
+        aid: target_aid(),
+        version: REQUIRED_APPLET_VERSION.to_string(),
+        imported: SlotEvidence {
+            public: PublicKeyEvidence::new(&imported.n, &imported.e),
+            mode: a3.expect("A3 failed"),
+        },
+        generated: a4.expect("A4 failed").0,
+        counter: counter.expect("Counter check failed"),
+    };
+    let path = snapshot_path();
+    write_snapshot(&path, &snapshot).expect("Snapshot write failed");
+    println!("Saved public persistence evidence to {}", path.display());
+    println!("Power off and reconnect the device, then run test_device_08_post_reset_persistence");
 }

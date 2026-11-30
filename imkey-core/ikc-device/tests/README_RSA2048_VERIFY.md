@@ -1,66 +1,67 @@
-# RSA-2048 & ECDSA P-256 新 COS 外部真机验证说明（Issue #31）
+# 新 COS RSA-2048 和 P-256 真机验证
 
-本测试套件位于 `imkey-core/ikc-device/tests/rsa2048_verify.rs`，直接复用 `ikc-transport` 的 USB-HID 通道与已安装 `RsaVerifyApplet`（分支 `imkey-applet@feature/rsa2048-verify`）的物理 imKey Pro 测试设备通信。
+本测试通过 `ikc-transport` 的 USB-HID 通道连接 imKey Pro，覆盖 [imkey-applet Issue #31](https://github.com/consenlabs/imkey-applet/issues/31) 的 A1–A6，以及测试密钥和计数器的断电持久化。所有命令从 `token-core-monorepo` 根目录执行。
 
 ## 前置条件
 
-1. 在 Windows JCIDE 环境中拉取 `imkey-applet` 的 `feature/rsa2048-verify` 分支，编译 `com.imkey.rsaverify.applet` 生成 CAP，并加载安装到**空白测试设备**（推荐 Instance AID：`695F727361`）。
-2. 通过 USB 将测试设备连接到本机。
+1. 在 Windows JCIDE 中使用 `imkey-applet` 的 `feature/rsa2048-verify` 分支构建 CAP。将 `RsaVerifyApplet` 安装到专用测试设备，默认 Instance AID 为 `695F727361`。本套件要求 SELECT 返回 `1.1.00`。
+2. 安装仓库 `rust-toolchain.toml` 指定的 Rust 工具链。在 Windows 上使用 MSVC 工具链时，安装 Visual Studio Build Tools 的 C++ 生成工具与 Windows SDK。
+3. 通过 USB 连接一台装有新 COS 的 imKey Pro 测试设备。测试会导入临时生成的 RSA-2048 私钥并在卡上生成另一把测试密钥，后续运行会更新这些测试密钥和计数器。
 
-> **注意**：`ikc-transport/src/hid_api.rs` 读取响应长度时存在 `(buf[5] as u8) + (buf[6] as u8)` 的 `>=256B` 截断问题，因此本测试默认启用了 Applet 缓冲分片读取模式（`USE_BUFFERED_MODE = true`，每次 HID 回包 ≤ 130B），无需修改生产 `ikc-transport` 即可稳定读取完整 256 字节 RSA 签名与公钥模数。
+## 离线自检
 
-## 常用执行命令
-
-### 1. 无硬件离线自检（验证本地 RSA-2048 CRT / PKCS#1 v1.5 / P-256 向量与 APDU 编解码）
-
-```bash
-cargo test -p ikc-device --test rsa2048_verify test_offline_rsa2048_crt_and_apdu_codec -- --nocapture
+```powershell
+cargo test --locked -p ikc-device --test rsa2048_verify -- --nocapture
 ```
 
-### 2. 一键全量真机验证（输出 Issue #31 Markdown 报告表与全部耗时）
+离线用例检查 RSA 参考签名、APDU 格式、P-256 向量结构以及断电快照的读写格式。OpenSSL CLI 可选。未安装时，真机测试使用内置 P-256 固定向量。
 
-```bash
-cargo test -p ikc-device --test rsa2048_verify test_device_run_all -- --ignored --nocapture
+## 真机验收
+
+```powershell
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_run_all -- --exact --ignored --nocapture
 ```
 
-如需打印每一条收发的原始 APDU 十六进制报文（便于抓包排查）：
+A1 要求 RSA-2048 CRT 对象探测通过。A2 要求五个 CRT 分量导入后密钥初始化成功。A3 探测 `01`、`02`、`03`、`06` 四条预哈希路径，并使用 `04` 对原文签名作基线。至少一条预哈希路径的 256 字节签名必须与主机参考签名逐字节一致。A4 片内生成 RSA-2048 密钥对并用导出的公钥在主机验签。A5 检查 P-256 单包、分片、片内 SHA-256 以及篡改反例。A6 记录 APDU 往返时间。
 
-```bash
-IMKEY_VERBOSE_APDU=1 cargo test -p ikc-device --test rsa2048_verify test_device_run_all -- --ignored --nocapture
+`PersonalizeData` 探针只读，按 `75..=330`、`331..=586`、`587..=714` 三段记录读取状态。各段可读时，可以确认这些地址的读取状态。空间分配和写权限需结合厂商说明核实。部分范围读失败时，结论记为待确认并保留 COS 错误码。
+
+全量通过后脚本保存 `rsa2048-persistence.json`，其中含两把公钥、各自可用的签名模式、Applet AID、版本和计数器。不含私钥。现有同名快照会在下一次全量通过时更新。
+
+将设备完全断电后重新连接，并在相同目录执行下列命令。重连前不要重新运行全量测试。测试会比对断电前的公钥与计数器，并用断电前的公钥验证两把密钥的签名。通过后计数器再自增一次并回读。
+
+```powershell
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_08_post_reset_persistence -- --exact --ignored --nocapture
 ```
 
-### 3. 单项分步执行（便于修改参数反复观察某一项）
+## 分项与诊断
 
-```bash
-# 01: SELECT 与 EEPROM/RAM 初始信息
-cargo test -p ikc-device --test rsa2048_verify test_device_01_select_and_info -- --ignored --nocapture
-
-# 02: A1/A3/A4/A5 能力矩阵探测（含 RSA-2048 与 RSA-4096）
-cargo test -p ikc-device --test rsa2048_verify test_device_02_probe_capabilities -- --ignored --nocapture
-
-# 03: A2/A3 Android 外部私钥导入 + 4 种 RSA-2048 签名模式逐字节对比与耗时
-cargo test -p ikc-device --test rsa2048_verify test_device_03_android_import_and_sign -- --ignored --nocapture
-
-# 04: A4 iOS 片内生成 RSA-2048 CRT 密钥对、测耗时、导出公钥并验签
-# （若 COS 仅支持 NOPAD+DECRYPT 或 PKCS1+ENCRYPT，可设 IMKEY_RSA_SIGN_MODE=02 或 03）
-cargo test -p ikc-device --test rsa2048_verify test_device_04_ios_onchip_keygen_and_sign -- --ignored --nocapture
-
-# 05: A5 WebAuthn ECDSA P-256 外部验签（单包/流式/片内 SHA-256 + 篡改反例）
-cargo test -p ikc-device --test rsa2048_verify test_device_05_webauthn_p256_verify -- --ignored --nocapture
-
-# 06: 底层安全区 CoinManager.PersonalizeData 只读容量边界探测（安全无写入）
-cargo test -p ikc-device --test rsa2048_verify test_device_06_probe_personalize_area_readonly -- --ignored --nocapture
-
-# 07: （仅限空白测试卡）PersonalizeData 写入-回读-恢复验证，可自定义偏移和长度
-IMKEY_PROBE_OFFSET=128 IMKEY_PROBE_LEN=32 cargo test -p ikc-device --test rsa2048_verify test_device_07_probe_personalize_area_write_restore -- --ignored --nocapture
-
-# 08: 拔插设备完全断电重连后，验证 EEPROM 密钥与单调计数器掉电持久化
-cargo test -p ikc-device --test rsa2048_verify test_device_08_post_reset_persistence -- --ignored --nocapture
+```powershell
+# SELECT 与内存信息
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_01_select_and_info -- --exact --ignored --nocapture
+# 基础能力矩阵，含 RSA-4096 的对象创建探针
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_02_probe_capabilities -- --exact --ignored --nocapture
+# 外部 CRT 导入与预哈希签名比对
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_03_android_import_and_sign -- --exact --ignored --nocapture
+# 片内 RSA-2048 密钥生成和独立验签
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_04_ios_onchip_keygen_and_sign -- --exact --ignored --nocapture
+# P-256 WebAuthn 验签
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_05_webauthn_p256_verify -- --exact --ignored --nocapture
+# PersonalizeData 只读诊断
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_06_probe_personalize_area_readonly -- --exact --ignored --nocapture
+# 可选的 RSA-4096 片内生成诊断
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_07_probe_rsa4096_keygen -- --exact --ignored --nocapture
 ```
 
-## 可选环境变量
+RSA-4096 的单项失败独立于 RSA-2048 验收。诊断成功表明 `genKeyPair()` 可用，尚需单独验证 4096 位密钥的签名能力。`com.ftsafe.security` 的预哈希接口和导出签名由 Applet 仓库的 Windows 构建验证流程核查，`06` 测试 Java Card 标准 `Signature.signPreComputedHash()`。
 
-- `IMKEY_RSA_AID`：自定义已安装的 Instance AID（默认 `695F727361`）
-- `IMKEY_VERBOSE_APDU=1`：打印全部原始 APDU 收发报文
-- `IMKEY_RSA_SIGN_MODE`：为 `04` / `08` 指定签名模式十六进制字节（`01`=NOPAD+ENC，`02`=NOPAD+DEC，`03`=PKCS1+ENC，`04`=Signature 基线）
-- `IMKEY_PROBE_OFFSET` / `IMKEY_PROBE_LEN`：为 `07` 指定 `PersonalizeData` 探测偏移与长度（最大 64）
+可按需设置 PowerShell 环境变量。`IMKEY_RSA_SIGN_MODE` 可指定片内生成键的签名模式 `01`、`02`、`03`、`04` 或 `06`，默认先试 `04`。第 08 项使用快照记录的模式。`IMKEY_RSA_SNAPSHOT` 需在断电前后指向同一文件。
+
+```powershell
+$env:IMKEY_RSA_AID = '695F727361'
+$env:IMKEY_RSA_SIGN_MODE = '06'
+$env:IMKEY_RSA_SNAPSHOT = 'C:\temp\rsa2048-persistence.json'
+$env:IMKEY_VERBOSE_APDU = '1'
+```
+
+`IMKEY_VERBOSE_APDU` 会输出原始 APDU，包括临时生成的测试私钥 CRT 分量。
