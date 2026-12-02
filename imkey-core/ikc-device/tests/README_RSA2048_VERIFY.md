@@ -34,6 +34,20 @@ A1 要求 RSA-2048 CRT 对象探测通过。A2 要求五个 CRT 分量导入后�
 cargo test --locked -p ikc-device --test rsa2048_verify test_device_08_post_reset_persistence -- --exact --ignored --nocapture
 ```
 
+## 导出片内生成密钥的签名样本
+
+可单独运行，也可在 VS Code 中运行该用例。用例直接读取设备当前的片内生成 RSA-2048 公钥，无需快照。若生成槽为空，可先运行第 04 项生成测试密钥。用例使用设备中已有的密钥，以模式 `04` 对固定原文做 SHA-256 + RSASSA-PKCS1-v1_5 签名。主机用公钥验证原文并拒绝篡改后的原文。私钥保留在 COS 内。
+
+```powershell
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_09_export_generated_rsa2048_signature -- --exact --ignored --nocapture
+```
+
+通过后，用例在 `target/rsa2048-signature-<时间戳>` 保存 `message.txt`（原文，无末尾换行）、`public-key.pem`（SPKI 公钥）和 `signature.bin`（原始 256 字节签名）。可通过 `IMKEY_RSA_SIGNING_SAMPLE_DIR` 指定一个新目录。进入用例输出的目录，执行以下命令进行独立验签。
+
+```powershell
+openssl dgst -sha256 -verify public-key.pem -signature signature.bin message.txt
+```
+
 ## 分项与诊断
 
 ```powershell
@@ -53,7 +67,9 @@ cargo test --locked -p ikc-device --test rsa2048_verify test_device_06_probe_per
 cargo test --locked -p ikc-device --test rsa2048_verify test_device_07_probe_rsa4096_keygen -- --exact --ignored --nocapture
 ```
 
-RSA-4096 的单项失败独立于 RSA-2048 验收。诊断成功表明 `genKeyPair()` 可用，尚需单独验证 4096 位密钥的签名能力。`com.ftsafe.security` 的预哈希接口和导出签名由 Applet 仓库的 Windows 构建验证流程核查，`06` 测试 Java Card 标准 `Signature.signPreComputedHash()`。
+RSA-4096 生成诊断独立于 RSA-2048 验收。`[SUPPORTED]` 表示已生成 4096 位 CRT 密钥对，签名能力需单独验证。`[UNSUPPORTED]` 表示卡端明确返回 `CryptoException(NO_SUCH_ALGORITHM=0x0003)`，探针正常结束。通信错误、其他卡端错误和无效响应仍会导致测试失败。
+
+`com.ftsafe.security` 的预哈希接口和导出签名由 Applet 仓库的 Windows 构建验证流程核查，`06` 测试 Java Card 标准 `Signature.signPreComputedHash()`。
 
 可按需设置 PowerShell 环境变量。`IMKEY_RSA_SIGN_MODE` 可指定片内生成键的签名模式 `01`、`02`、`03`、`04` 或 `06`，默认先试 `04`。第 08 项使用快照记录的模式。`IMKEY_RSA_SNAPSHOT` 需在断电前后指向同一文件。
 

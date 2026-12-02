@@ -15,12 +15,13 @@
 //!
 //! RSA responses are read in 128-byte chunks for compatibility with the verification Applet.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use ikc_transport::hid_api::hid_connect;
 use ikc_transport::message::send_apdu_timeout;
 use num_bigint_dig::Sign;
 use rand::rngs::OsRng;
 use rand::RngCore;
+use rsa::pkcs8::{EncodePublicKey, LineEnding};
 use rsa::{BigUint, PaddingScheme, PublicKey, PublicKeyParts, RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -768,7 +769,7 @@ impl PublicKeyEvidence {
     }
 }
 
-fn read_generated_public_key(exp_len: usize) -> Result<PublicKeyEvidence> {
+fn read_generated_public_key(expected_exp_len: Option<usize>) -> Result<PublicKeyEvidence> {
     let mut modulus = Vec::with_capacity(RSA2048_BYTES);
     for part in [0x01, 0x02] {
         let resp = transmit(
@@ -782,6 +783,7 @@ fn read_generated_public_key(exp_len: usize) -> Result<PublicKeyEvidence> {
             ),
             DEFAULT_TIMEOUT_SEC,
         )?;
+        ensure!(resp.sw != 0x6985, "The generated RSA key slot is empty");
         require_response(
             &resp,
             RSA_SIGNATURE_CHUNK as usize,
@@ -789,31 +791,52 @@ fn read_generated_public_key(exp_len: usize) -> Result<PublicKeyEvidence> {
         )?;
         modulus.extend_from_slice(&resp.data);
     }
+    // A short APDU with Le=0x00 allows up to 256 response bytes.
+    let exp_le = expected_exp_len.map_or(0x00, |len| len as u8);
     let exp = transmit(
-        &build_apdu(CLA, INS_RSA_GET_PUBKEY, 0x03, 0x00, &[], exp_len as u8),
+        &build_apdu(CLA, INS_RSA_GET_PUBKEY, 0x03, 0x00, &[], exp_le),
         DEFAULT_TIMEOUT_SEC,
     )?;
-    require_response(&exp, exp_len, "INS_RSA_GET_PUBKEY exponent")?;
+    if let Some(expected) = expected_exp_len {
+        require_response(&exp, expected, "INS_RSA_GET_PUBKEY exponent")?;
+    } else {
+        ensure!(
+            exp.sw == 0x9000 && (1..=RSA2048_BYTES).contains(&exp.data.len()),
+            "INS_RSA_GET_PUBKEY exponent: SW={:04X}, got {} data bytes",
+            exp.sw,
+            exp.data.len()
+        );
+    }
     Ok(PublicKeyEvidence::new(&modulus, &exp.data))
 }
 
-fn step_rsa_keygen(p1: u8, expected_mod_len: u16) -> Result<(f64, usize)> {
+fn step_rsa_keygen(p1: u8, expected_mod_len: u16) -> Result<Option<(f64, usize)>> {
     let gen = transmit(
         &build_apdu(CLA, INS_RSA_GEN_KEYPAIR, p1, 0x00, &[], 7),
         KEYGEN_TIMEOUT_SEC,
     )?;
-    require_response(&gen, 7, "INS_RSA_GEN_KEYPAIR")?;
+    let Some(exp_len) = rsa_keygen_exponent_len(&gen, expected_mod_len)? else {
+        return Ok(None);
+    };
+    println!(
+        "  genKeyPair: N={expected_mod_len}B, E={exp_len}B, {:.1} ms RTT",
+        gen.elapsed_ms
+    );
+    Ok(Some((gen.elapsed_ms, exp_len)))
+}
+
+fn rsa_keygen_exponent_len(gen: &ApduResp, expected_mod_len: u16) -> Result<Option<usize>> {
+    require_response(gen, 7, "INS_RSA_GEN_KEYPAIR")?;
+    if apdu_tuple(&gen.data) == (0x01, 0x0003) {
+        return Ok(None);
+    }
     require_ok_tuple(&gen.data, "genKeyPair")?;
     let mod_len = u16::from_be_bytes([gen.data[3], gen.data[4]]);
     let exp_len = u16::from_be_bytes([gen.data[5], gen.data[6]]);
     if mod_len != expected_mod_len || exp_len == 0 || exp_len > mod_len {
         bail!("Unexpected generated key lengths: N={mod_len}, E={exp_len}");
     }
-    println!(
-        "  genKeyPair: N={mod_len}B, E={exp_len}B, {:.1} ms RTT",
-        gen.elapsed_ms
-    );
-    Ok((gen.elapsed_ms, exp_len as usize))
+    Ok(Some(exp_len as usize))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -824,8 +847,9 @@ struct SlotEvidence {
 
 fn step_ios_onchip_keygen_and_sign(modes: &[u8]) -> Result<(SlotEvidence, f64, f64)> {
     println!("\n[A4/A6] iOS on-chip RSA-2048 CRT key generation and verification");
-    let (keygen_ms, expected_exp_len) = step_rsa_keygen(0x00, RSA2048_BYTES as u16)?;
-    let public = read_generated_public_key(expected_exp_len)?;
+    let (keygen_ms, expected_exp_len) = step_rsa_keygen(0x00, RSA2048_BYTES as u16)?
+        .context("RSA-2048 CRT genKeyPair: CryptoException(NO_SUCH_ALGORITHM=0x0003)")?;
+    let public = read_generated_public_key(Some(expected_exp_len))?;
     let pub_key = public.verification_key()?;
     let message = b"imKey-iOS-Distribution-CSR-Test-Payload-2026";
     let digest = sha256_bytes(message);
@@ -1099,6 +1123,22 @@ fn snapshot_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("rsa2048-persistence.json"))
 }
 
+fn read_snapshot() -> Result<PersistenceSnapshot> {
+    let path = snapshot_path();
+    let data = fs::read(&path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let snapshot: PersistenceSnapshot =
+        serde_json::from_slice(&data).with_context(|| format!("Invalid {}", path.display()))?;
+    ensure!(
+        snapshot.aid.eq_ignore_ascii_case(&target_aid()),
+        "Snapshot AID mismatch"
+    );
+    ensure!(
+        snapshot.version == REQUIRED_APPLET_VERSION,
+        "Snapshot applet version mismatch"
+    );
+    Ok(snapshot)
+}
+
 fn write_snapshot(path: &Path, snapshot: &PersistenceSnapshot) -> Result<()> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let mut name = path
@@ -1245,6 +1285,31 @@ fn test_offline_android_acceptance_requires_prehash_and_rejects_wrong_signatures
         .unwrap_err()
         .to_string()
         .contains("06: signature mismatch"));
+}
+
+#[test]
+fn test_offline_rsa_keygen_distinguishes_unsupported_from_errors() {
+    let response = |sw, data: &[u8]| ApduResp {
+        data: data.to_vec(),
+        sw,
+        elapsed_ms: 1.0,
+    };
+    let supported = [0, 0, 0, 2, 0, 0, 3];
+    let unsupported = [1, 0, 3, 0, 0, 0, 0];
+    let no_resource = [2, 0, 5, 0, 0, 0, 0];
+
+    assert_eq!(
+        rsa_keygen_exponent_len(&response(0x9000, &supported), 512).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        rsa_keygen_exponent_len(&response(0x9000, &unsupported), 512).unwrap(),
+        None
+    );
+    assert!(rsa_keygen_exponent_len(&response(0x9000, &no_resource), 512).is_err());
+    assert!(rsa_keygen_exponent_len(&response(0x6A81, &unsupported), 512).is_err());
+    assert!(rsa_keygen_exponent_len(&response(0x9000, &unsupported[..3]), 512).is_err());
+    assert!(rsa_keygen_exponent_len(&response(0x9000, &supported), 256).is_err());
 }
 
 #[test]
@@ -1415,25 +1480,19 @@ fn test_device_06_probe_personalize_area_readonly() {
 fn test_device_07_probe_rsa4096_keygen() {
     let _card = lock_card_for_test();
     select_verify_applet().expect("SELECT failed");
-    step_rsa_keygen(0x02, 512).expect("RSA-4096 genKeyPair did not succeed");
+    match step_rsa_keygen(0x02, 512).expect("RSA-4096 genKeyPair probe failed") {
+        Some(_) => println!("[SUPPORTED] RSA-4096 CRT genKeyPair"),
+        None => println!(
+            "[UNSUPPORTED] RSA-4096 CRT genKeyPair: CryptoException(NO_SUCH_ALGORITHM=0x0003)"
+        ),
+    }
 }
 
 #[test]
 #[ignore = "run only after capturing a snapshot and unplugging and reconnecting the test device"]
 fn test_device_08_post_reset_persistence() {
     let _card = lock_card_for_test();
-    let path = snapshot_path();
-    let raw = fs::read(&path).unwrap_or_else(|err| panic!("Cannot read {}: {err}", path.display()));
-    let snapshot: PersistenceSnapshot =
-        serde_json::from_slice(&raw).expect("Invalid reset snapshot");
-    assert!(
-        snapshot.aid.eq_ignore_ascii_case(&target_aid()),
-        "Snapshot AID mismatch"
-    );
-    assert_eq!(
-        snapshot.version, REQUIRED_APPLET_VERSION,
-        "Snapshot applet version mismatch"
-    );
+    let snapshot = read_snapshot().expect("Cannot load reset snapshot");
     select_verify_applet().expect("SELECT failed");
     let info = step_get_info().expect("GET_INFO failed");
     print_info("Post-reset", &info);
@@ -1450,8 +1509,9 @@ fn test_device_08_post_reset_persistence() {
         0x03,
         "RSA slots lost initialization across reset"
     );
-    let generated = read_generated_public_key(snapshot.generated.public.exponent_hex.len() / 2)
-        .expect("Post-reset public key readback failed");
+    let generated =
+        read_generated_public_key(Some(snapshot.generated.public.exponent_hex.len() / 2))
+            .expect("Post-reset public key readback failed");
     assert_eq!(
         generated, snapshot.generated.public,
         "Generated public key changed across reset"
@@ -1465,6 +1525,63 @@ fn test_device_08_post_reset_persistence() {
         "[PASS] Counter persisted at {} and advanced to {counter}",
         snapshot.counter
     );
+}
+
+#[test]
+#[ignore = "requires an imKey Pro with a generated RSA-2048 key"]
+fn test_device_09_export_generated_rsa2048_signature() -> Result<()> {
+    let _card = lock_card_for_test();
+    select_verify_applet()?;
+    let public = read_generated_public_key(None)?;
+    let public_key = public.verification_key()?;
+    let message = b"imKey COS RSA-2048 signature verification";
+    let (signature, elapsed_ms) = rsa_sign_on_card(RSA_MODE_MESSAGE, KEY_SLOT_GENERATED, message)?
+        .context("Generated key did not accept SHA-256/PKCS#1 v1.5 message signing")?;
+    public_key
+        .verify(
+            PaddingScheme::new_pkcs1v15_sign::<Sha256>(),
+            &sha256_bytes(message),
+            &signature,
+        )
+        .context("Host verification of the COS signature failed")?;
+    let mut changed_message = *message;
+    changed_message[0] ^= 1;
+    ensure!(
+        public_key
+            .verify(
+                PaddingScheme::new_pkcs1v15_sign::<Sha256>(),
+                &sha256_bytes(&changed_message),
+                &signature,
+            )
+            .is_err(),
+        "Host verification accepted an altered message"
+    );
+
+    let pem = public_key.to_public_key_pem(LineEnding::LF)?;
+    let output = if let Some(path) = env::var_os("IMKEY_RSA_SIGNING_SAMPLE_DIR") {
+        PathBuf::from(path)
+    } else {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("rsa2048-signature-{stamp}"))
+    };
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir(&output)
+        .with_context(|| format!("Cannot create new sample directory {}", output.display()))?;
+    fs::write(output.join("message.txt"), message)?;
+    fs::write(output.join("public-key.pem"), pem)?;
+    fs::write(output.join("signature.bin"), signature)?;
+    println!(
+        "[PASS] COS signature verified; altered message rejected ({elapsed_ms:.1} ms signing RTT)"
+    );
+    println!("[PASS] Signature sample exported to {}", output.display());
+    Ok(())
 }
 
 fn required_result<T>(label: &str, result: &Result<T>) -> bool {

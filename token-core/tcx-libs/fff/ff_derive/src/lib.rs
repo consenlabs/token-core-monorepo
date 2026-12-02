@@ -759,7 +759,7 @@ fn prime_field_impl(
 
         let mut gen = proc_macro2::TokenStream::new();
         gen.extend(quote! {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
             {
                 if *::fff::CPU_SUPPORTS_ADX_INSTRUCTION {
                     ::fff::mod_mul_4w_assign(&mut (#a.0).0, &(#b.0).0);
@@ -767,7 +767,7 @@ fn prime_field_impl(
                     #default_impl
                 }
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(all(target_arch = "x86_64", not(target_os = "windows"))))]
             {
                 #default_impl
             }
