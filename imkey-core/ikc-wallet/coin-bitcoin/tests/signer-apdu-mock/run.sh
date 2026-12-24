@@ -42,24 +42,13 @@ transport = tmp / 'imkey-core/ikc-transport/src'
 shutil.copy2(test_dir / 'fixture/transport_mock.rs', transport / 'p2wsh_test_mock.rs')
 lib = transport / 'lib.rs'
 lib.write_text(lib.read_text() + '\n// Inserted only in the disposable offline test copy.\npub mod p2wsh_test_mock;\n')
-message = transport / 'message.rs'
-code = message.read_text()
-original = '    hid_api::hid_send(&apdu, timeout)'
-replacement = '    crate::p2wsh_test_mock::send(&apdu, timeout)'
-if code.count(original) != 1:
-    raise SystemExit('transport changed; refusing to run without a verified APDU interception')
-code = code.replace(original, replacement, 1)
-import_hid = '#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]\nuse super::hid_api;\n'
-if code.count(import_hid) != 1:
-    raise SystemExit('transport imports changed; verify offline fixture before running')
-message.write_text(code.replace(import_hid, '', 1))
-# Even a future test that calls hid_connect directly cannot reach a device.
+# Exercise the real HidApduTransport, replacing only its device boundary.
 (transport / 'hid_api.rs').write_text('''use crate::Result;
 pub fn hid_connect(_: &str) -> Result<()> {
     Err(anyhow::anyhow!("offline fixture forbids physical devices"))
 }
-pub fn hid_send(_: &str, _: i32) -> Result<String> {
-    Err(anyhow::anyhow!("offline fixture forbids physical devices"))
+pub fn hid_send(apdu: &str, timeout: i32) -> Result<String> {
+    crate::p2wsh_test_mock::send(apdu, timeout)
 }
 ''')
 PY

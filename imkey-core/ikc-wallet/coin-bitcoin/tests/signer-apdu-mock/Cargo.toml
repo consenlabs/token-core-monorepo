@@ -11,7 +11,7 @@ ikc-device = { path = "../../../../ikc-device" }
 ikc-transport = { path = "../../../../ikc-transport" }
 bitcoin = "=0.32.9"
 hex = "=0.4.3"
-anyhow = "=1.0.102"
+anyhow = "=1.0.103"
 
 [patch.crates-io]
 crypto-common = { path = "../../../../../vendor/crypto-common-0.1.7" }
