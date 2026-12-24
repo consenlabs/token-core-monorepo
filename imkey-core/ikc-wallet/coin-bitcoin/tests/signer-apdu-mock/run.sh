@@ -58,7 +58,7 @@ message.write_text(code.replace(import_hid, '', 1))
 pub fn hid_connect(_: &str) -> Result<()> {
     Err(anyhow::anyhow!("offline fixture forbids physical devices"))
 }
-pub fn hid_send(_: &String, _: i32) -> Result<String> {
+pub fn hid_send(_: &str, _: i32) -> Result<String> {
     Err(anyhow::anyhow!("offline fixture forbids physical devices"))
 }
 ''')
