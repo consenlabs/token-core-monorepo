@@ -5,7 +5,7 @@ use crate::api::{
 };
 use crate::error_handling::Result;
 use crate::filemanager::{cache_keystore, KEYSTORE_MAP, WALLET_FILE_DIR};
-use crate::filemanager::{flush_keystore, LEGACY_WALLET_FILE_DIR};
+use crate::filemanager::{flush_keystore, write_atomic, LEGACY_WALLET_FILE_DIR};
 use crate::handler::{encode_message, encrypt_xpub};
 use anyhow::anyhow;
 use ethereum_types::H160;
@@ -92,20 +92,21 @@ pub fn remove_old_keystore_by_id(id: &str) -> Option<Vec<String>> {
     marked_files
 }
 
-fn mark_keystore_as_migrated(legacy_file_id: &str, migrated_file_id: &str) {
+fn mark_keystore_as_migrated(legacy_file_id: &str, migrated_file_id: &str) -> Result<()> {
     let result = read_migrated_map();
     let mut map: HashMap<String, Vec<String>> = result.1;
     let migrated_file = result.0;
 
     let file_ids = map.entry(migrated_file_id.to_string()).or_insert(vec![]);
     if file_ids.contains(&legacy_file_id.to_string()) {
-        return;
+        return Ok(());
     }
 
     file_ids.push(legacy_file_id.to_string());
 
     let json_str = serde_json::to_string(&map).unwrap();
-    fs::write(&migrated_file, json_str).expect("write migrated.json");
+    write_atomic(Path::new(&migrated_file), json_str.as_bytes())?;
+    Ok(())
 }
 
 pub(crate) fn migrate_keystore(data: &[u8]) -> Result<Vec<u8>> {
@@ -150,7 +151,7 @@ pub(crate) fn migrate_keystore(data: &[u8]) -> Result<Vec<u8>> {
         let mut existed_id = "".to_string();
         let fingerprint = keystore.fingerprint();
         {
-            let mut keystore_map = KEYSTORE_MAP.write();
+            let keystore_map = KEYSTORE_MAP.write();
             let existed_ks: Vec<&Keystore> = keystore_map
                 .values()
                 .filter(|ks| ks.fingerprint() == fingerprint)
@@ -162,14 +163,14 @@ pub(crate) fn migrate_keystore(data: &[u8]) -> Result<Vec<u8>> {
                     .find(|ks| existed_keystore_file(&ks.id()))
                     .expect("At least one keystore file should be existed")
                     .id();
-                // Note: Temporary retention of the old ID,
-                // so that users can continue to use the old ID for subsequent operations.
-                keystore_map.insert(param.id, keystore.clone());
             }
         }
 
         if is_existed {
-            mark_keystore_as_migrated(&id, &existed_id);
+            mark_keystore_as_migrated(&id, &existed_id)?;
+            // Temporarily retain the old ID only after its migration marker
+            // has been persisted, so a failed migration does not update cache.
+            KEYSTORE_MAP.write().insert(param.id, keystore.clone());
 
             return encode_message(MigrateKeystoreResult {
                 is_existed: true,
@@ -177,8 +178,6 @@ pub(crate) fn migrate_keystore(data: &[u8]) -> Result<Vec<u8>> {
                 keystore: None,
             });
         } else {
-            mark_keystore_as_migrated(&id, &keystore.id());
-
             let identity = keystore.identity();
 
             let keystore_result = KeystoreResult {
@@ -199,6 +198,7 @@ pub(crate) fn migrate_keystore(data: &[u8]) -> Result<Vec<u8>> {
                 keystore: Some(keystore_result),
             });
             flush_keystore(&keystore)?;
+            mark_keystore_as_migrated(&id, &keystore.id())?;
             cache_keystore(keystore);
             return ret;
         }
