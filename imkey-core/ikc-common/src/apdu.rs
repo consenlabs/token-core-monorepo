@@ -82,6 +82,20 @@ impl BtcApdu {
         apdu.to_hex().to_uppercase()
     }
 
+    pub fn btc_authenticated_transaction_chunk(
+        ins: u8,
+        p1: u8,
+        p2: u8,
+        data: &[u8],
+    ) -> Result<String> {
+        if data.len() > LC_MAX as usize {
+            return Err(anyhow::anyhow!("btc_transaction_apdu_exceeds_data_limit"));
+        }
+        let mut apdu = ApduHeader::new(0x80, ins, p1, p2, data.len() as u8).to_array();
+        apdu.extend_from_slice(data);
+        Ok(hex::encode_upper(apdu))
+    }
+
     pub fn btc_sign(index: u8, hash_type: u8, path: &str) -> String {
         let path_bytes = path.as_bytes();
         let mut apdu =
@@ -640,7 +654,15 @@ pub struct ApduCheck {}
 
 impl ApduCheck {
     pub fn check_response(response_data: &str) -> Result<()> {
-        let response_data: &str = &response_data[response_data.len() - 4..];
+        if response_data.len() < 4 || response_data.len() % 2 != 0 {
+            return Err(ApduError::ImkeyApduWrongLength.into());
+        }
+        let status = response_data
+            .get(response_data.len() - 4..)
+            .filter(|status| status.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or(ApduError::ImkeyCommandDataError)?;
+        let response_data = status.to_ascii_uppercase();
+        let response_data = response_data.as_str();
         match response_data {
             "9000" => Ok(()),
             "6940" => Err(ApduError::ImkeyUserNotConfirmed.into()),
@@ -669,6 +691,20 @@ mod tests {
         Apdu, ApduCheck, ApduHeader, BtcApdu, CoinCommonApdu, CosmosApdu, EosApdu, EthApdu, ImkApdu,
     };
     use hex::FromHex;
+
+    #[test]
+    fn malformed_apdu_status_returns_an_error() {
+        assert!(ApduCheck::check_response("").is_err());
+        assert!(ApduCheck::check_response("900").is_err());
+        assert!(ApduCheck::check_response("00900").is_err());
+        assert!(ApduCheck::check_response("€900").is_err());
+        assert!(ApduCheck::check_response("zzzz").is_err());
+        assert_eq!(
+            ApduCheck::check_response("6d00").unwrap_err().to_string(),
+            "imkey_applet_function_not_supported"
+        );
+        assert!(ApduCheck::check_response("01239000").is_ok());
+    }
 
     #[test]
     fn select_applet_test() {

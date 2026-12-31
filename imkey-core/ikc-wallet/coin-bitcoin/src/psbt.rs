@@ -1,62 +1,65 @@
-use crate::address::BtcAddress;
 use crate::btcapi::{PsbtInput, PsbtOutput};
-use crate::common::{ensure_p2wsh_version, get_address_version, get_xpub_data, select_btc_applet};
+use crate::change_candidates::{
+    bitcoin_network_id, psbt_change_path, send_change_candidates, SingleWalletChange,
+    MAX_CHANGE_CANDIDATES,
+};
+use crate::common::{ensure_transaction_preview_version, get_xpub_data, select_btc_applet};
+use crate::input_proof::{
+    authenticated_transaction_chunk, check_previous_output, segwit_sign_apdu, send_input_proof,
+    InputReceipt, TRANSACTION_CHUNK_BYTES,
+};
+use crate::multisig::{is_multisig_script_input, MultisigChangePolicy, MultisigSpend};
 use crate::Result;
 use anyhow::anyhow;
-use bitcoin::blockdata::script::Builder;
+use bitcoin::blockdata::opcodes::all::{
+    OP_CHECKSIG, OP_CHECKSIGADD, OP_CHECKSIGVERIFY, OP_CODESEPARATOR,
+};
+use bitcoin::blockdata::script::{Builder, Instruction};
 use bitcoin::consensus::{serialize, Decodable, Encodable};
-use bitcoin::psbt::Psbt;
-use bitcoin::schnorr::UntweakedPublicKey;
-use bitcoin::util::taproot::{TapLeafHash, TapTweakHash};
+use bitcoin::psbt::{Input, Psbt};
+use bitcoin::util::bip32::DerivationPath;
+use bitcoin::util::sighash::{Prevouts, SighashCache};
+use bitcoin::util::taproot::{ControlBlock, LeafVersion, TapLeafHash, TapTweakHash};
 use bitcoin::{
     Address, EcdsaSig, EcdsaSighashType, Network, PublicKey, SchnorrSig, SchnorrSighashType,
     Script, TxOut, WPubkeyHash, Witness,
 };
-use bitcoin_hashes::hex::ToHex;
 use bitcoin_hashes::{hash160, Hash};
 use hex::FromHex;
 use ikc_common::apdu::{ApduCheck, BtcApdu};
-use ikc_common::coin_info::coin_info_from_param;
-use ikc_common::constants;
-use ikc_common::constants::TIMEOUT_LONG;
-use ikc_common::error::{ApduError, CoinError, CommonError};
-use ikc_common::path::{check_path_validity, get_account_path};
-use ikc_common::utility::{bigint_to_byte_vec, hex_to_bytes, secp256k1_sign, sha256_hash};
+use ikc_common::constants::{LC_MAX, MAX_UTXO_NUMBER, TIMEOUT_LONG};
+use ikc_common::error::{ApduError, CoinError};
+use ikc_common::path::check_path_validity;
 use ikc_device::device_binding::KEY_MANAGER;
 use ikc_device::device_manager::get_btc_apple_version;
 use ikc_transport::message::{send_apdu, send_apdu_timeout};
 use secp256k1::{
-    ecdsa::Signature, schnorr::Signature as SchnorrSignature, PublicKey as Secp256k1PublicKey,
+    ecdsa::Signature, schnorr::Signature as SchnorrSignature, Message,
+    PublicKey as Secp256k1PublicKey, Secp256k1, XOnlyPublicKey,
 };
-use std::collections::BTreeMap;
+use std::convert::TryFrom;
 use std::io::Cursor;
 use std::str::FromStr;
 use std::sync::Mutex;
-use std::usize;
 
-// BTC applet releases from 1.6.12 onward must include the P2WSH display fix.
-// A missing or malformed capability/version never permits a P2WSH preview.
-fn ensure_p2wsh_preview_supported<F>(outputs: &[TxOut], read_version: F) -> Result<()>
-where
-    F: FnOnce() -> Result<String>,
-{
-    if !outputs
-        .iter()
-        .any(|output| output.script_pubkey.is_v0_p2wsh())
-    {
-        return Ok(());
-    }
-    let version = read_version()?;
-    for output in outputs {
-        ensure_p2wsh_version(&output.script_pubkey, &version)?;
-    }
-    Ok(())
+const PSBT_PREVIEW_MAX_BYTES: usize = 512;
+
+enum PreviewState {
+    Initial,
+    InputsPrepared(Vec<InputReceipt>, Option<SingleWalletChange>),
+    Confirmed(Vec<InputReceipt>),
 }
 
-#[derive(Default)]
-struct P2wshPreviewState {
-    version_checked: bool,
-    preview_confirmed: bool,
+enum TaprootSpend<'a> {
+    Key {
+        output_key: XOnlyPublicKey,
+        tweak: TapTweakHash,
+    },
+    Script {
+        leaf: TapLeafHash,
+        script: &'a Script,
+        control: &'a ControlBlock,
+    },
 }
 
 pub struct PsbtSigner<'a> {
@@ -65,9 +68,8 @@ pub struct PsbtSigner<'a> {
     auto_finalize: bool,
     prevouts: Vec<TxOut>,
     network: Network,
-    preview_output: Vec<TxOut>,
-    is_sign_message: bool,
-    p2wsh_preview_state: Mutex<P2wshPreviewState>,
+    preview_state: Mutex<PreviewState>,
+    multisig_account: Mutex<Option<DerivationPath>>,
 }
 
 impl<'a> PsbtSigner<'a> {
@@ -78,106 +80,177 @@ impl<'a> PsbtSigner<'a> {
         network: Network,
         is_sign_message: bool,
     ) -> Result<Self> {
-        let mut psbt_signer = PsbtSigner {
+        if is_sign_message {
+            return Err(anyhow!(
+                "bip322_signing_requires_a_dedicated_device_protocol"
+            ));
+        }
+        Ok(Self {
             psbt,
             derivation_path: derivation_path.to_string(),
-            prevouts: vec![],
             auto_finalize,
+            prevouts: vec![],
             network,
-            preview_output: vec![],
-            is_sign_message,
-            p2wsh_preview_state: Mutex::new(P2wshPreviewState::default()),
-        };
-        psbt_signer.get_preview_output()?;
-        Ok(psbt_signer)
-    }
-
-    fn has_p2wsh_output(&self) -> bool {
-        self.preview_output
-            .iter()
-            .any(|output| output.script_pubkey.is_v0_p2wsh())
+            preview_state: Mutex::new(PreviewState::Initial),
+            multisig_account: Mutex::new(None),
+        })
     }
 
     pub fn sign(&mut self, pub_keys: &Vec<String>) -> Result<()> {
-        if self.has_p2wsh_output() {
-            let state = self
-                .p2wsh_preview_state
-                .lock()
-                .map_err(|_| ApduError::ImkeyUserNotConfirmed)?;
-            if !state.preview_confirmed {
-                return Err(ApduError::ImkeyUserNotConfirmed.into());
-            }
+        let state = self
+            .preview_state
+            .get_mut()
+            .map_err(|_| ApduError::ImkeyUserNotConfirmed)?;
+        let receipts = match std::mem::replace(state, PreviewState::Initial) {
+            PreviewState::Confirmed(receipts) => receipts,
+            _ => return Err(ApduError::ImkeyUserNotConfirmed.into()),
+        };
+        if pub_keys.len() != self.prevouts.len() {
+            return Err(CoinError::InvalidUtxo.into());
         }
-        for idx in 0..self.prevouts.len() {
+        let finalized: Vec<bool> = (0..self.prevouts.len())
+            .map(|index| self.verify_final_multisig(index))
+            .collect::<Result<_>>()?;
+        let last_pending = finalized.iter().rposition(|finished| !finished);
+        for (idx, already_final) in finalized.into_iter().enumerate() {
+            if already_final {
+                continue;
+            }
+            let last = Some(idx) == last_pending;
             let prevout = &self.prevouts[idx];
 
-            if prevout.script_pubkey.is_p2pkh() {
+            let completed = if prevout.script_pubkey.is_p2pkh() {
                 self.sign_p2pkh(idx, &pub_keys[idx])?;
-
                 if self.auto_finalize {
                     self.finalize_p2pkh(idx);
                 }
+                self.auto_finalize
+            } else if is_multisig_script_input(&prevout.script_pubkey, &self.psbt.inputs[idx]) {
+                self.sign_p2wsh(idx, &pub_keys[idx], &receipts[idx], last)?;
+                self.auto_finalize && self.finalize_p2wsh(idx)?
             } else if prevout.script_pubkey.is_p2sh() {
-                self.sign_p2sh_nested_p2wpkh(idx, &pub_keys[idx])?;
-
+                self.sign_p2sh_nested_p2wpkh(idx, &pub_keys[idx], &receipts[idx], last)?;
                 if self.auto_finalize {
                     self.finalize_p2sh_nested_p2wpkh(idx);
                 }
+                self.auto_finalize
             } else if prevout.script_pubkey.is_v0_p2wpkh() {
-                self.sign_p2wpkh(idx, &pub_keys[idx])?;
-
+                self.sign_p2wpkh(idx, &pub_keys[idx], &receipts[idx], last)?;
                 if self.auto_finalize {
                     self.finalize_p2wpkh(idx);
                 }
-            } else if !self.psbt.inputs.first().unwrap().tap_scripts.is_empty() {
-                let input = self.psbt.inputs[idx].clone();
-                let (_, script_leaf) = input.tap_scripts.first_key_value().unwrap();
-                let (script, leaf_version) = script_leaf;
-                self.sign_p2tr_script(
-                    idx,
-                    &pub_keys[idx],
-                    Some((
-                        TapLeafHash::from_script(script, leaf_version.clone()).into(),
-                        0xFFFFFFFF,
-                    )),
-                )?;
-
-                if self.auto_finalize {
-                    self.finalize_p2tr(idx);
-                }
+                self.auto_finalize
             } else if prevout.script_pubkey.is_v1_p2tr() {
-                self.sign_p2tr(idx, &pub_keys[idx])?;
+                self.sign_p2tr(idx, &pub_keys[idx], last)?
+            } else {
+                return Err(anyhow!("psbt_unsupported_input_script: input {}", idx));
+            };
 
-                if self.auto_finalize {
-                    self.finalize_p2tr(idx);
-                }
-            }
-
-            if self.auto_finalize {
+            if completed {
                 self.clear_finalized_input(idx);
             }
         }
 
+        // The legacy signing command takes an ordinal instead of an end flag.
+        // Reselect only if its last pending input preceded an already-final one.
+        if last_pending.map_or(true, |idx| {
+            idx + 1 < self.prevouts.len() && self.prevouts[idx].script_pubkey.is_p2pkh()
+        }) {
+            select_btc_applet()?;
+        }
         Ok(())
     }
 
     pub fn prevouts(&mut self) -> Result<()> {
-        let len = self.psbt.inputs.len();
-        let mut utxos = Vec::with_capacity(len);
-
-        for i in 0..len {
-            let input = &self.psbt.inputs[i];
-            let utxo = if let Some(witness_utxo) = &input.witness_utxo {
-                witness_utxo
-            } else if let Some(non_witness_utxo) = &input.non_witness_utxo {
-                let vout = self.psbt.unsigned_tx.input[i].previous_output.vout;
-                &non_witness_utxo.output[vout as usize]
-            } else {
-                return Err(CoinError::InvalidUtxo.into());
-            };
-            utxos.push(utxo.clone());
+        self.prevouts.clear();
+        *self
+            .multisig_account
+            .get_mut()
+            .map_err(|_| CoinError::InvalidUtxo)? = None;
+        let inputs = &self.psbt.unsigned_tx.input;
+        if inputs.is_empty() || inputs.len() != self.psbt.inputs.len() {
+            return Err(CoinError::InvalidUtxo.into());
         }
-        self.prevouts = utxos;
+        if inputs.len() > MAX_UTXO_NUMBER {
+            return Err(CoinError::ImkeyExceededMaxUtxoNumber.into());
+        }
+
+        let mut prevouts = Vec::with_capacity(inputs.len());
+        for (index, (txin, psbt_input)) in inputs.iter().zip(&self.psbt.inputs).enumerate() {
+            let previous_tx = psbt_input
+                .non_witness_utxo
+                .as_ref()
+                .ok_or_else(|| anyhow!("btc_missing_previous_transaction: input {}", index))?;
+            let output = check_previous_output(previous_tx, txin.previous_output, index)?;
+            if let Some(witness_utxo) = &psbt_input.witness_utxo {
+                if witness_utxo != output {
+                    return Err(anyhow!(
+                        "btc_previous_transaction_output_mismatch: input {}",
+                        index
+                    ));
+                }
+            }
+            prevouts.push(output.clone());
+        }
+        self.prevouts = prevouts;
+        Ok(())
+    }
+
+    fn single_key_ecdsa_sighash(input: &Input, index: usize) -> Result<EcdsaSighashType> {
+        if input.ecdsa_hash_ty().ok() != Some(EcdsaSighashType::All) {
+            return Err(anyhow!("psbt_unsupported_ecdsa_sighash: input {}", index));
+        }
+        Ok(EcdsaSighashType::All)
+    }
+
+    fn single_key_matches_prevout(&self, prevout: &Script, key: &Secp256k1PublicKey) -> bool {
+        let public_key = PublicKey::new(*key);
+        if prevout.is_p2pkh() {
+            Address::p2pkh(&public_key, self.network).script_pubkey() == *prevout
+        } else if prevout.is_v0_p2wpkh() {
+            Address::p2wpkh(&public_key, self.network)
+                .map(|address| address.script_pubkey() == *prevout)
+                .unwrap_or(false)
+        } else if prevout.is_p2sh() {
+            Address::p2shwpkh(&public_key, self.network)
+                .map(|address| address.script_pubkey() == *prevout)
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    fn single_key_path(&self, index: usize) -> Result<String> {
+        let input = &self.psbt.inputs[index];
+        let prevout = &self.prevouts[index].script_pubkey;
+        if !input.bip32_derivation.is_empty() {
+            return input
+                .bip32_derivation
+                .iter()
+                .find(|(key, _)| self.single_key_matches_prevout(prevout, key))
+                .map(|(_, (_, path))| path.to_string())
+                .ok_or_else(|| anyhow!("psbt_no_matching_signing_key: input {}", index));
+        }
+        if !self.derivation_path.is_empty() {
+            Ok(format!("{}/0/0", self.derivation_path))
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    fn validate_supported_outputs(&self) -> Result<()> {
+        for (index, tx_out) in self.psbt.unsigned_tx.output.iter().enumerate() {
+            let script = &tx_out.script_pubkey;
+            let supported = script.is_p2pkh()
+                || script.is_p2sh()
+                || script.is_v0_p2wpkh()
+                || script.is_v0_p2wsh()
+                || script.is_v1_p2tr()
+                || script.is_op_return();
+            if !supported {
+                return Err(anyhow!("psbt_unsupported_output_script: output {}", index));
+            }
+        }
         Ok(())
     }
 
@@ -206,24 +279,91 @@ impl<'a> PsbtSigner<'a> {
     }
 
     pub fn get_pub_key(&self) -> Result<Vec<String>> {
-        let mut pub_key_vec = vec![];
+        let mut pub_key_vec = Vec::with_capacity(self.prevouts.len());
+        let mut account = self
+            .multisig_account
+            .lock()
+            .map_err(|_| CoinError::InvalidUtxo)?;
+        *account = None;
+        let mut common_multisig_account = None;
+        let mut same_multisig_account = true;
         for (idx, tx_out) in self.prevouts.iter().enumerate() {
-            let path = if tx_out.script_pubkey.is_v1_p2tr() {
-                self.get_path(idx, true)?
+            let input = &self.psbt.inputs[idx];
+            let script = &tx_out.script_pubkey;
+            if self.verify_final_multisig(idx)? {
+                pub_key_vec.push(String::new());
+            } else if script.is_v1_p2tr() {
+                Self::taproot_sighash(input)?;
+                let paths = self.taproot_paths(idx)?;
+                let mut owned = None;
+                for path in paths {
+                    let key = Self::device_pub_key(&path)?;
+                    if self
+                        .taproot_spend(idx, &path, key.x_only_public_key().0)
+                        .is_some()
+                    {
+                        owned = Some(key);
+                        break;
+                    }
+                }
+                let key = owned
+                    .ok_or_else(|| anyhow!("psbt_no_supported_taproot_spend: input {}", idx))?;
+                pub_key_vec.push(key.to_string());
+            } else if is_multisig_script_input(script, input) {
+                let spend = Self::multisig_spend_for_signing(input, script, idx)?;
+                let network = bitcoin_network_id(self.network)?;
+                let requested_path = if self.derivation_path.is_empty() {
+                    DerivationPath::master()
+                } else {
+                    self.derivation_path.parse()?
+                };
+                let mut paths = spend.signing_paths(input, network, &requested_path);
+                paths.sort_unstable();
+                paths.dedup();
+                let mut owned = None;
+                for path in paths {
+                    let public_key = Self::device_pub_key(&path.to_string())?;
+                    if spend.signing_path(input, network, &public_key).as_ref() == Some(&path) {
+                        let origin = DerivationPath::from(path.as_ref()[..4].to_vec());
+                        owned = Some((public_key, origin));
+                        break;
+                    }
+                }
+                let (public_key, origin) =
+                    owned.ok_or_else(|| anyhow!("psbt_no_device_multisig_key: input {}", idx))?;
+                same_multisig_account &= common_multisig_account
+                    .as_ref()
+                    .map_or(true, |previous| *previous == origin);
+                common_multisig_account = Some(origin);
+                pub_key_vec.push(public_key.to_string());
+            } else if script.is_p2pkh() || script.is_p2sh() || script.is_v0_p2wpkh() {
+                Self::single_key_ecdsa_sighash(input, idx)?;
+                let path = self.single_key_path(idx)?;
+                let key = Self::device_pub_key(&path)?;
+                if !self.single_key_matches_prevout(script, &key) {
+                    return Err(anyhow!("psbt_no_matching_signing_key: input {}", idx));
+                }
+                pub_key_vec.push(key.to_string());
             } else {
-                self.get_path(idx, false)?
-            };
-
-            let xpub_data = get_xpub_data(&path, false)?;
-            let derive_pub_key = &xpub_data[..130];
-            let public_key = Secp256k1PublicKey::from_str(derive_pub_key)?;
-            pub_key_vec.push(public_key.to_string())
+                return Err(anyhow!("psbt_unsupported_input_script: input {}", idx));
+            }
         }
-
+        if same_multisig_account {
+            *account = common_multisig_account;
+        }
         Ok(pub_key_vec)
     }
 
+    fn device_pub_key(path: &str) -> Result<Secp256k1PublicKey> {
+        let xpub_data = get_xpub_data(path, false)?;
+        let pub_key = xpub_data
+            .get(..130)
+            .ok_or_else(|| anyhow!("btc_invalid_device_public_key"))?;
+        Ok(Secp256k1PublicKey::from_str(pub_key)?)
+    }
+
     fn sign_p2pkh(&mut self, idx: usize, pub_key: &str) -> Result<()> {
+        Self::single_key_ecdsa_sighash(&self.psbt.inputs[idx], idx)?;
         let mut input_data_vec = vec![];
         for (x, prevout) in self.prevouts.iter().enumerate() {
             let mut temp_serialize_txin = self
@@ -238,24 +378,28 @@ impl<'a> PsbtSigner<'a> {
             }
             input_data_vec.extend_from_slice(serialize(&temp_serialize_txin).as_slice());
         }
-        input_data_vec.extend(serialize(&self.psbt.unsigned_tx.output));
         let btc_perpare_apdu_list = BtcApdu::btc_single_utxo_sign_prepare(0x50, &input_data_vec);
         for apdu in btc_perpare_apdu_list {
             ApduCheck::check_response(&send_apdu(apdu)?)?;
         }
-        let path = self.get_path(idx, false)?;
+        let path = self.single_key_path(idx)?;
         let btc_sign_apdu =
             BtcApdu::btc_single_utxo_sign(idx as u8, EcdsaSighashType::All.to_u32() as u8, &path);
 
-        let btc_sign_apdu_return = send_apdu(btc_sign_apdu)?;
-        ApduCheck::check_response(&btc_sign_apdu_return)?;
-        let btc_sign_apdu_return =
-            &btc_sign_apdu_return[..btc_sign_apdu_return.len() - 4].to_string();
-        let sign_result_str = btc_sign_apdu_return[2..btc_sign_apdu_return.len() - 2].to_string();
-
-        let mut signature_obj = Signature::from_compact(&hex::decode(&sign_result_str)?)?;
-        signature_obj.normalize_s();
+        let signature_obj = Self::ecdsa_response(&send_apdu(btc_sign_apdu)?)?;
         let pub_key = PublicKey::from_str(pub_key)?;
+        let digest = SighashCache::new(&self.psbt.unsigned_tx).legacy_signature_hash(
+            idx,
+            &self.prevouts[idx].script_pubkey,
+            EcdsaSighashType::All.to_u32(),
+        )?;
+        Secp256k1::verification_only()
+            .verify_ecdsa(
+                &Message::from_slice(&digest[..])?,
+                &signature_obj,
+                &pub_key.inner,
+            )
+            .map_err(|_| anyhow!("psbt_invalid_device_ecdsa_signature: input {}", idx))?;
         self.psbt.inputs[idx]
             .partial_sigs
             .insert(pub_key, EcdsaSig::sighash_all(signature_obj));
@@ -263,369 +407,486 @@ impl<'a> PsbtSigner<'a> {
         Ok(())
     }
 
-    fn sign_p2sh_nested_p2wpkh(&mut self, idx: usize, pub_key: &str) -> Result<()> {
-        let temp_serialize_txin = self
-            .psbt
-            .unsigned_tx
-            .input
-            .get(idx)
-            .expect("get_input_error")
-            .clone();
-        let prevout = &self.prevouts[idx];
-        // let pub_key = &self.get_pub_key(idx, false)?;
-        let mut data: Vec<u8> = vec![];
-        //txhash and vout
-        let txhash_data = serialize(&temp_serialize_txin.previous_output);
-        data.extend(txhash_data.iter());
-        //lock script
-        let script = Script::new_v0_p2wpkh(&WPubkeyHash::from_hash(hash160::Hash::hash(
-            &hex_to_bytes(pub_key)?,
-        )));
-        let script = script.p2wpkh_script_code().expect("must be v0_p2wpkh");
-        data.extend(serialize(&script).iter());
-        //amount
-        let mut utxo_amount = num_bigint::BigInt::from(prevout.value).to_signed_bytes_le();
-        while utxo_amount.len() < 8 {
-            utxo_amount.push(0x00);
-        }
-        data.extend(utxo_amount.iter());
-        //set sequence
-        let sequence = serialize(&temp_serialize_txin.sequence).to_vec();
-        data.extend(sequence);
-        //set length
-        data.insert(0, data.len() as u8);
-        //address
-        let mut address_data: Vec<u8> = vec![];
-        let sign_path = self.get_path(idx, false)?;
-        address_data.push(sign_path.as_bytes().len() as u8);
-        address_data.extend_from_slice(sign_path.as_bytes());
-        data.extend(address_data.iter());
-
-        let sign_apdu = if idx == (self.psbt.unsigned_tx.input.len() - 1) {
-            BtcApdu::btc_segwit_sign(true, 0x01, data)
-        } else {
-            BtcApdu::btc_segwit_sign(false, 0x01, data)
-        };
-        let sign_apdu_return_data = send_apdu(sign_apdu)?;
-        ApduCheck::check_response(&sign_apdu_return_data)?;
-
-        //build signature obj
-        let sign_result_vec =
-            Vec::from_hex(&sign_apdu_return_data[2..sign_apdu_return_data.len() - 6]).unwrap();
-        let mut signature_obj = Signature::from_compact(sign_result_vec.as_slice())?;
-        signature_obj.normalize_s();
-        //generator der sign data
-        let mut sign_result_vec = signature_obj.serialize_der().to_vec();
-        //add hash type
-        sign_result_vec.push(EcdsaSighashType::All.to_u32() as u8);
-        let pub_key = PublicKey::from_str(pub_key)?;
-        self.psbt.inputs[idx]
-            .partial_sigs
-            .insert(pub_key, EcdsaSig::sighash_all(signature_obj));
-        Ok(())
-    }
-
-    fn sign_p2wpkh(&mut self, idx: usize, pub_key: &str) -> Result<()> {
-        let temp_serialize_txin = self
-            .psbt
-            .unsigned_tx
-            .input
-            .get(idx)
-            .expect("get_input_error")
-            .clone();
-        let prevout = &self.prevouts[idx];
-        let mut data: Vec<u8> = vec![];
-        //txhash and vout
-        let txhash_data = serialize(&temp_serialize_txin.previous_output);
-        data.extend(txhash_data.iter());
-        //lock script
-        let script = prevout
-            .script_pubkey
-            .p2wpkh_script_code()
-            .expect("must be v0_p2wpkh");
-        data.extend(serialize(&script).iter());
-        //amount
-        let mut utxo_amount = num_bigint::BigInt::from(prevout.value).to_signed_bytes_le();
-        while utxo_amount.len() < 8 {
-            utxo_amount.push(0x00);
-        }
-        data.extend(utxo_amount.iter());
-        //set sequence
-        let sequence = serialize(&temp_serialize_txin.sequence).to_vec();
-        data.extend(sequence);
-        //set length
-        data.insert(0, data.len() as u8);
-        //address
-        let mut address_data: Vec<u8> = vec![];
-        let sign_path = self.get_path(idx, false)?;
-        address_data.push(sign_path.as_bytes().len() as u8);
-        address_data.extend_from_slice(sign_path.as_bytes());
-        data.extend(address_data.iter());
-
-        let sign_apdu = if idx == (self.psbt.unsigned_tx.input.len() - 1) {
-            BtcApdu::btc_segwit_sign(true, 0x01, data)
-        } else {
-            BtcApdu::btc_segwit_sign(false, 0x01, data)
-        };
-        let sign_apdu_return_data = send_apdu(sign_apdu)?;
-        ApduCheck::check_response(&sign_apdu_return_data)?;
-        //build signature obj
-        let sign_result_vec =
-            Vec::from_hex(&sign_apdu_return_data[2..sign_apdu_return_data.len() - 6]).unwrap();
-        let mut signature_obj = Signature::from_compact(sign_result_vec.as_slice())?;
-        signature_obj.normalize_s();
-        let pub_key = PublicKey::from_str(pub_key)?;
-        self.psbt.inputs[idx]
-            .partial_sigs
-            .insert(pub_key, EcdsaSig::sighash_all(signature_obj));
-        Ok(())
-    }
-
-    fn sign_p2tr(&mut self, idx: usize, pub_key: &str) -> Result<()> {
-        let mut data: Vec<u8> = vec![];
-        // epoch (1).
-        data.push(0x00u8);
-        // hash_type (1).
-        data.push(SchnorrSighashType::Default as u8);
-        //nVersion (4):
-        //nLockTime (4)
-        // data.extend(serialize(&PackedLockTime::ZERO));
-        data.extend(serialize(&self.psbt.unsigned_tx.lock_time));
-        //prevouts_hash + amounts_hash + script_pubkeys_hash + sequences_hash + sha_outputs (32)
-        //spend_type (1)
-        data.push(0x00u8);
-        //input_index (4)
-        data.extend(serialize(&(idx as u32)));
-
-        let mut path_data: Vec<u8> = vec![];
-        let sign_path = self.get_path(idx, true)?;
-        path_data.push(sign_path.as_bytes().len() as u8);
-        path_data.extend_from_slice(sign_path.as_bytes());
-        data.extend(path_data.iter());
-
-        let mut tweaked_pub_key_data: Vec<u8> = vec![];
-        let untweaked_public_key = UntweakedPublicKey::from_str(&pub_key[2..66])?;
-        let tweaked_pub_key = TapTweakHash::from_key_and_tweak(untweaked_public_key, None).to_vec();
-        tweaked_pub_key_data.push(tweaked_pub_key.len() as u8);
-        tweaked_pub_key_data.extend_from_slice(&tweaked_pub_key);
-        data.extend(tweaked_pub_key_data.iter());
-
-        let sign_apdu = if idx == (self.psbt.unsigned_tx.input.len() - 1) {
-            BtcApdu::btc_taproot_sign(true, data)
-        } else {
-            BtcApdu::btc_taproot_sign(false, data)
-        };
-        let sign_result = send_apdu(sign_apdu)?;
-        ApduCheck::check_response(&sign_result)?;
-
-        let sign_bytes = hex_to_bytes(&sign_result[2..(sign_result.len() - 4)])?;
-        let sig = SchnorrSignature::from_slice(&sign_bytes)?;
-        self.psbt.inputs[idx].tap_key_sig = Some(SchnorrSig {
-            hash_ty: SchnorrSighashType::Default,
-            sig,
-        });
-
-        Ok(())
-    }
-
-    fn sign_p2tr_script(
+    fn sign_p2sh_nested_p2wpkh(
         &mut self,
         idx: usize,
         pub_key: &str,
-        leaf_hash_code_separator: Option<(TapLeafHash, u32)>,
+        receipt: &InputReceipt,
+        last: bool,
     ) -> Result<()> {
-        let mut data: Vec<u8> = vec![];
-        // epoch (1).
-        data.push(0x00u8);
-        // hash_type (1).
-        data.push(SchnorrSighashType::Default as u8);
-        //nVersion (4):
-        //nLockTime (4)
-        // data.extend(serialize(&PackedLockTime::ZERO));
-        data.extend(serialize(&self.psbt.unsigned_tx.lock_time));
-        //prevouts_hash + amounts_hash + script_pubkeys_hash + sequences_hash + sha_outputs (32)
-        //spend_type (1)
-        let mut spend_type = 0u8;
-        if leaf_hash_code_separator.is_some() {
-            spend_type |= 2u8;
+        Self::single_key_ecdsa_sighash(&self.psbt.inputs[idx], idx)?;
+        let pub_key = PublicKey::from_str(pub_key)?;
+        let witness_program = Script::new_v0_p2wpkh(&WPubkeyHash::from_hash(hash160::Hash::hash(
+            &pub_key.to_bytes(),
+        )));
+        let script = witness_program
+            .p2wpkh_script_code()
+            .expect("must be v0_p2wpkh");
+        let path = self.single_key_path(idx)?;
+        self.sign_segwit_v0(idx, pub_key, &script, &path, receipt, last, false)
+    }
+
+    fn sign_p2wpkh(
+        &mut self,
+        idx: usize,
+        pub_key: &str,
+        receipt: &InputReceipt,
+        last: bool,
+    ) -> Result<()> {
+        Self::single_key_ecdsa_sighash(&self.psbt.inputs[idx], idx)?;
+        let script = self.prevouts[idx]
+            .script_pubkey
+            .p2wpkh_script_code()
+            .expect("must be v0_p2wpkh");
+        let path = self.single_key_path(idx)?;
+        self.sign_segwit_v0(
+            idx,
+            PublicKey::from_str(pub_key)?,
+            &script,
+            &path,
+            receipt,
+            last,
+            false,
+        )
+    }
+
+    fn multisig_spend_for_signing<'b>(
+        input: &'b Input,
+        script: &Script,
+        index: usize,
+    ) -> Result<MultisigSpend<'b>> {
+        if input.ecdsa_hash_ty().ok() != Some(EcdsaSighashType::All) {
+            return Err(anyhow!(
+                "psbt_unsupported_multisig_sighash: input {}",
+                index
+            ));
         }
-        data.push(spend_type);
-        //input_index (4)
-        data.extend(serialize(&(idx as u32)));
-        //leaf hash code separator
-        if let Some((hash, code_separator_pos)) = leaf_hash_code_separator {
-            let mut temp_data = hash.into_inner().to_vec();
-            temp_data.push(0x00u8); //key_version_0
-            let code_separator_pos = code_separator_pos.to_be_bytes();
-            temp_data.extend(code_separator_pos);
-            data.push(temp_data.len() as u8);
-            data.extend(temp_data);
+        if input.sighash_type.is_some()
+            && input
+                .partial_sigs
+                .values()
+                .any(|sig| sig.hash_ty != EcdsaSighashType::All)
+        {
+            return Err(anyhow!(
+                "psbt_conflicting_multisig_sighash: input {}",
+                index
+            ));
         }
-        let mut path_data: Vec<u8> = vec![];
-        let sign_path = self.get_path(idx, true)?;
-        path_data.push(sign_path.as_bytes().len() as u8);
-        path_data.extend_from_slice(sign_path.as_bytes());
-        data.extend(path_data.iter());
-        let mut tweaked_pub_key_data: Vec<u8> = vec![];
-        let untweaked_public_key = UntweakedPublicKey::from_str(&pub_key[2..66])?;
-        let tweaked_pub_key = TapTweakHash::from_key_and_tweak(untweaked_public_key, None).to_vec();
-        tweaked_pub_key_data.push(tweaked_pub_key.len() as u8);
-        tweaked_pub_key_data.extend_from_slice(&tweaked_pub_key);
-        data.extend(tweaked_pub_key_data.iter());
+        MultisigSpend::from_input(input, script)
+            .ok_or_else(|| anyhow!("psbt_unsupported_multisig_script: input {}", index))
+    }
 
-        let sign_apdu = if idx == (self.psbt.unsigned_tx.input.len() - 1) {
-            BtcApdu::btc_taproot_script_sign(true, data)
-        } else {
-            BtcApdu::btc_taproot_script_sign(false, data)
-        };
+    fn sign_p2wsh(
+        &mut self,
+        idx: usize,
+        pub_key: &str,
+        receipt: &InputReceipt,
+        last: bool,
+    ) -> Result<()> {
+        let input = &self.psbt.inputs[idx];
+        let spend =
+            Self::multisig_spend_for_signing(input, &self.prevouts[idx].script_pubkey, idx)?;
+        let pub_key = PublicKey::from_str(pub_key)?;
+        let path = spend
+            .signing_path(input, bitcoin_network_id(self.network)?, &pub_key.inner)
+            .ok_or_else(|| anyhow!("psbt_no_device_multisig_key: input {}", idx))?;
+        let script_code = spend.witness_script.clone();
+        self.sign_segwit_v0(
+            idx,
+            pub_key,
+            &script_code,
+            &path.to_string(),
+            receipt,
+            last,
+            true,
+        )
+    }
 
-        let sign_result = send_apdu(sign_apdu)?;
-        ApduCheck::check_response(&sign_result)?;
+    fn sign_segwit_v0(
+        &mut self,
+        idx: usize,
+        pub_key: PublicKey,
+        script_code: &Script,
+        path: &str,
+        receipt: &InputReceipt,
+        last: bool,
+        verify_multisig: bool,
+    ) -> Result<()> {
+        let tx_in = &self.psbt.unsigned_tx.input[idx];
+        let mut data = vec![0];
+        data.extend(serialize(&tx_in.previous_output));
+        data.extend(serialize(script_code));
+        data.extend(self.prevouts[idx].value.to_le_bytes());
+        data.extend(serialize(&tx_in.sequence));
+        data[0] = u8::try_from(data.len() - 1)?;
+        data.push(u8::try_from(path.len())?);
+        data.extend(path.as_bytes());
 
-        let sign_bytes = hex_to_bytes(&sign_result[2..(sign_result.len() - 4)])?;
-        let sig = SchnorrSignature::from_slice(&sign_bytes)?;
-        self.psbt.inputs[idx].tap_key_sig = Some(SchnorrSig {
-            hash_ty: SchnorrSighashType::Default,
-            sig,
-        });
-
+        let command = segwit_sign_apdu(last, data, Some(receipt))?;
+        let signature = Self::ecdsa_response(&send_apdu(command)?)?;
+        let message = self.multisig_digest(idx, script_code)?;
+        Secp256k1::verification_only()
+            .verify_ecdsa(&message, &signature, &pub_key.inner)
+            .map_err(|_| {
+                if verify_multisig {
+                    anyhow!("psbt_invalid_device_multisig_signature: input {}", idx)
+                } else {
+                    anyhow!("psbt_invalid_device_ecdsa_signature: input {}", idx)
+                }
+            })?;
+        self.psbt.inputs[idx]
+            .partial_sigs
+            .insert(pub_key, EcdsaSig::sighash_all(signature));
         Ok(())
     }
 
-    pub fn calc_tx_hash(&self) -> Result<()> {
-        // Selecting an applet clears transient transaction data, so check the
-        // version before preparing any transaction hashes, never during preview.
-        let mut state = if self.has_p2wsh_output() {
-            Some(
-                self.p2wsh_preview_state
-                    .lock()
-                    .map_err(|_| ApduError::ImkeyUserNotConfirmed)?,
-            )
-        } else {
-            None
+    fn ecdsa_response(response: &str) -> Result<Signature> {
+        ApduCheck::check_response(response)?;
+        let payload = hex::decode(response)?;
+        if payload.len() != 68 {
+            return Err(anyhow!("btc_invalid_ecdsa_signature_response"));
+        }
+        let mut signature = Signature::from_compact(&payload[1..65])?;
+        signature.normalize_s();
+        Ok(signature)
+    }
+
+    fn taproot_sighash(input: &Input) -> Result<SchnorrSighashType> {
+        match input.schnorr_hash_ty()? {
+            sighash @ (SchnorrSighashType::Default | SchnorrSighashType::All) => Ok(sighash),
+            _ => Err(anyhow!("psbt_unsupported_taproot_sighash")),
+        }
+    }
+
+    fn taproot_paths(&self, index: usize) -> Result<Vec<String>> {
+        let origins = &self.psbt.inputs[index].tap_key_origins;
+        if origins.is_empty() {
+            return Ok(vec![self.get_path(index, true)?]);
+        }
+        let mut paths: Vec<_> = origins
+            .values()
+            .map(|(_, (_, path))| path.to_string())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    fn taproot_spend(
+        &self,
+        index: usize,
+        path: &str,
+        key: XOnlyPublicKey,
+    ) -> Option<TaprootSpend<'_>> {
+        let input = &self.psbt.inputs[index];
+        let output = &self.prevouts[index].script_pubkey;
+        let output_key = XOnlyPublicKey::from_slice(output.as_bytes().get(2..)?).ok()?;
+        let secp = Secp256k1::verification_only();
+        let origin = input.tap_key_origins.get(&key);
+        if origin.map_or(!input.tap_key_origins.is_empty(), |(_, (_, key_path))| {
+            key_path.to_string() != path
+        }) {
+            return None;
+        }
+        for (control, (script, version)) in &input.tap_scripts {
+            let leaf = TapLeafHash::from_script(script, *version);
+            if *version == LeafVersion::TapScript
+                && control.leaf_version == *version
+                && origin.map_or(true, |(leaves, _)| leaves.contains(&leaf))
+                && tapleaf_signs_for_key(script, key)
+                && control.verify_taproot_commitment(&secp, output_key, script)
+            {
+                return Some(TaprootSpend::Script {
+                    leaf,
+                    script,
+                    control,
+                });
+            }
+        }
+
+        if origin.map_or(false, |(leaves, _)| !leaves.is_empty())
+            || input
+                .tap_internal_key
+                .map_or(false, |internal| internal != key)
+            || *output != Script::new_v1_p2tr(&secp, key, input.tap_merkle_root)
+        {
+            return None;
+        }
+        Some(TaprootSpend::Key {
+            output_key,
+            tweak: TapTweakHash::from_key_and_tweak(key, input.tap_merkle_root),
+        })
+    }
+
+    fn sign_p2tr(&mut self, index: usize, pub_key: &str, last: bool) -> Result<bool> {
+        let key = Secp256k1PublicKey::from_str(pub_key)?.x_only_public_key().0;
+        let (path, spend) = self
+            .taproot_paths(index)?
+            .into_iter()
+            .find_map(|path| {
+                self.taproot_spend(index, &path, key)
+                    .map(|spend| (path, spend))
+            })
+            .ok_or_else(|| anyhow!("psbt_no_supported_taproot_spend: input {}", index))?;
+        let sighash = Self::taproot_sighash(&self.psbt.inputs[index])?;
+        let leaf = match spend {
+            TaprootSpend::Key { .. } => None,
+            TaprootSpend::Script { leaf, .. } => Some(leaf),
         };
-        if let Some(state) = state.as_mut() {
-            state.version_checked = false;
-            state.preview_confirmed = false;
+
+        // The applet fills version, verified inputs and confirmed outputs.
+        let mut data = vec![0, sighash as u8];
+        data.extend(serialize(&self.psbt.unsigned_tx.lock_time));
+        data.push(if leaf.is_some() { 2 } else { 0 });
+        data.extend((index as u32).to_le_bytes());
+        if let Some(leaf) = leaf {
+            data.push(37);
+            data.extend_from_slice(&leaf[..]);
+            data.push(0);
+            data.extend(u32::MAX.to_le_bytes());
         }
-        ensure_p2wsh_preview_supported(&self.preview_output, get_btc_apple_version)?;
-        let mut txhash_vout_vec = vec![];
-        let mut sequence_vec = vec![];
-        let mut amount_vec = vec![];
-        let mut script_pubkeys_vec = vec![];
-        for (idx, tx_in) in self.psbt.unsigned_tx.input.iter().enumerate() {
-            let prevout = &self.prevouts[idx];
-            txhash_vout_vec.extend(serialize(&tx_in.previous_output));
-            sequence_vec.extend(serialize(&tx_in.sequence));
-            amount_vec.extend(serialize(&prevout.value));
-            script_pubkeys_vec.extend(serialize(&prevout.script_pubkey));
+        if path.is_empty()
+            || data.len() + 1 + path.len() + if leaf.is_some() { 0 } else { 33 } > LC_MAX as usize
+        {
+            return Err(anyhow!("psbt_taproot_signing_request_too_long"));
         }
-        let mut calc_hash_apdu = vec![];
-        calc_hash_apdu.extend(BtcApdu::btc_prepare(0x31, 0x40, &txhash_vout_vec));
-        calc_hash_apdu.extend(BtcApdu::btc_prepare(0x31, 0x80, &sequence_vec));
-        calc_hash_apdu.extend(BtcApdu::btc_prepare(0x31, 0x20, &amount_vec));
-        calc_hash_apdu.extend(BtcApdu::btc_prepare(0x31, 0x21, &script_pubkeys_vec));
-        for apdu in calc_hash_apdu {
-            ApduCheck::check_response(&send_apdu(apdu)?)?;
+        data.push(u8::try_from(path.len())?);
+        data.extend(path.as_bytes());
+        let command = match spend {
+            TaprootSpend::Key { tweak, .. } => {
+                data.push(32);
+                data.extend_from_slice(&tweak[..]);
+                BtcApdu::btc_taproot_sign(last, data)
+            }
+            TaprootSpend::Script { .. } => BtcApdu::btc_taproot_script_sign(last, data),
+        };
+
+        let response = send_apdu(command)?;
+        ApduCheck::check_response(&response)?;
+        let payload = hex::decode(response)?;
+        if payload.len() != 67 || payload[0] != 64 {
+            return Err(anyhow!("psbt_invalid_taproot_signature_response"));
         }
-        if let Some(state) = state.as_mut() {
-            state.version_checked = true;
+        let sig = SchnorrSignature::from_slice(&payload[1..65])?;
+        let mut cache = SighashCache::new(&self.psbt.unsigned_tx);
+        let prevouts = Prevouts::All(&self.prevouts);
+        let (digest, signing_key) = match spend {
+            TaprootSpend::Key { output_key, .. } => (
+                cache.taproot_key_spend_signature_hash(index, &prevouts, sighash)?,
+                output_key,
+            ),
+            TaprootSpend::Script { leaf, .. } => (
+                cache.taproot_script_spend_signature_hash(index, &prevouts, leaf, sighash)?,
+                key,
+            ),
+        };
+        Secp256k1::verification_only()
+            .verify_schnorr(&sig, &Message::from_slice(&digest[..])?, &signing_key)
+            .map_err(|_| anyhow!("psbt_invalid_device_taproot_signature: input {}", index))?;
+
+        let signature = SchnorrSig {
+            hash_ty: sighash,
+            sig,
+        };
+        let mut witness = Witness::new();
+        witness.push(signature.to_vec());
+        let completed = match spend {
+            TaprootSpend::Key { .. } => self.auto_finalize,
+            TaprootSpend::Script {
+                script, control, ..
+            } => {
+                if self.auto_finalize && is_single_checksig_leaf(script, key) {
+                    witness.push(script.as_bytes());
+                    witness.push(control.serialize());
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        let input = &mut self.psbt.inputs[index];
+        if let Some(leaf) = leaf {
+            input.tap_script_sigs.insert((key, leaf), signature);
+        } else {
+            input.tap_key_sig = Some(signature);
         }
+        if completed {
+            input.final_script_witness = Some(witness);
+        }
+        Ok(completed)
+    }
+
+    pub fn calc_tx_hash(&self) -> Result<()> {
+        self.calc_tx_hash_with_keys(&self.get_pub_key()?)
+    }
+
+    fn calc_tx_hash_with_keys(&self, pub_keys: &[String]) -> Result<()> {
+        let mut state = self
+            .preview_state
+            .lock()
+            .map_err(|_| ApduError::ImkeyUserNotConfirmed)?;
+        *state = PreviewState::Initial;
+
+        let inputs = &self.psbt.unsigned_tx.input;
+        if inputs.is_empty() || inputs.len() != self.prevouts.len() {
+            return Err(CoinError::InvalidUtxo.into());
+        }
+        if inputs.len() > MAX_UTXO_NUMBER {
+            return Err(CoinError::ImkeyExceededMaxUtxoNumber.into());
+        }
+
+        let single_wallet = (pub_keys.len() == inputs.len())
+            .then_some(pub_keys)
+            .and_then(|keys| {
+                let paths: Vec<_> = self
+                    .prevouts
+                    .iter()
+                    .zip(keys)
+                    .enumerate()
+                    .map(|(index, (prevout, public_key))| {
+                        if !prevout.script_pubkey.is_v1_p2tr() {
+                            return self.single_key_path(index).ok();
+                        }
+                        // BIP371 may list other keys ahead of the device's own key.
+                        let key = public_key
+                            .parse::<Secp256k1PublicKey>()
+                            .ok()?
+                            .x_only_public_key()
+                            .0;
+                        self.taproot_paths(index).ok()?.into_iter().find(|path| {
+                            matches!(
+                                self.taproot_spend(index, path, key),
+                                Some(TaprootSpend::Key { .. })
+                            )
+                        })
+                    })
+                    .collect::<Option<_>>()?;
+                SingleWalletChange::from_inputs(
+                    self.network,
+                    paths.iter().zip(&self.prevouts).zip(keys).map(
+                        |((path, prevout), public_key)| {
+                            (path.as_str(), &prevout.script_pubkey, public_key.as_str())
+                        },
+                    ),
+                )
+            });
+
+        // The version query reselects the applet. Send proofs afterwards
+        // so the proofs, preview, and signing share one device session.
+        ensure_transaction_preview_version(&get_btc_apple_version()?)?;
+        self.validate_supported_outputs()?;
+        let mut receipts = Vec::with_capacity(inputs.len());
+        for (index, (input, psbt_input)) in inputs.iter().zip(&self.psbt.inputs).enumerate() {
+            let previous_tx = psbt_input
+                .non_witness_utxo
+                .as_ref()
+                .ok_or_else(|| anyhow!("btc_missing_previous_transaction: input {}", index))?;
+            receipts.push(send_input_proof(
+                inputs.len(),
+                index,
+                input.previous_output,
+                input.sequence,
+                previous_tx,
+            )?);
+        }
+        *state = PreviewState::InputsPrepared(receipts, single_wallet);
         Ok(())
     }
 
     pub fn tx_preview(&self, network: Network) -> Result<()> {
-        // Keep preparation and preview serial for the same signer. Selecting
-        // another applet here would clear the prepared transient device state.
-        let mut state = if self.has_p2wsh_output() {
-            Some(
-                self.p2wsh_preview_state
-                    .lock()
-                    .map_err(|_| ApduError::ImkeyUserNotConfirmed)?,
-            )
-        } else {
-            None
+        let mut state = self
+            .preview_state
+            .lock()
+            .map_err(|_| ApduError::ImkeyUserNotConfirmed)?;
+        let (receipts, single_wallet) = match std::mem::replace(&mut *state, PreviewState::Initial)
+        {
+            PreviewState::InputsPrepared(receipts, single_wallet) => (receipts, single_wallet),
+            _ => return Err(ApduError::ImkeyUserNotConfirmed.into()),
         };
-        if let Some(state) = state.as_mut() {
-            state.preview_confirmed = false;
-            if !state.version_checked {
-                return Err(CommonError::UpgradeApplet.into());
+        if network != self.network {
+            return Err(CoinError::ImkeySdkIllegalArgument.into());
+        }
+
+        let transaction = &self.psbt.unsigned_tx;
+        let network_id = bitcoin_network_id(network)?;
+        if transaction.output.is_empty() {
+            return Err(anyhow!("psbt_requires_at_least_one_output"));
+        }
+        self.validate_supported_outputs()?;
+        self.output_totals()?;
+        let mut body = vec![network_id];
+        body.extend(transaction.version.to_le_bytes());
+        body.push(transaction.input.len() as u8);
+        body.extend(serialize(&transaction.lock_time));
+        body.extend(serialize(&transaction.output));
+        if body.len() > PSBT_PREVIEW_MAX_BYTES {
+            return Err(anyhow!(
+                "psbt_preview_exceeds_output_data_limit: {} bytes exceeds {}",
+                body.len(),
+                PSBT_PREVIEW_MAX_BYTES
+            ));
+        }
+
+        let candidates: Vec<_> = transaction
+            .output
+            .iter()
+            .zip(&self.psbt.outputs)
+            .enumerate()
+            .filter_map(|(index, (output, metadata))| {
+                psbt_change_path(metadata, &output.script_pubkey, network, network_id)
+                    .filter(|path| {
+                        single_wallet
+                            .as_ref()
+                            .map_or(false, |policy| policy.allows(path))
+                    })
+                    .map(|path| (index, path))
+            })
+            .take(MAX_CHANGE_CANDIDATES)
+            .collect();
+        let mut remaining = MAX_CHANGE_CANDIDATES;
+        if let Some(account) = self
+            .multisig_account
+            .lock()
+            .map_err(|_| CoinError::InvalidUtxo)?
+            .as_ref()
+        {
+            if let Some(policy) =
+                MultisigChangePolicy::from_psbt(self.psbt, &self.prevouts, network, network_id)
+            {
+                remaining -= policy.send(network, account)?;
             }
-            if self.is_sign_message {
-                return Err(ApduError::ImkeyUserNotConfirmed.into());
-            }
         }
-        let (total_amount, fee, _outputs) = self.get_preview_info()?;
-        let mut preview_data = vec![];
-        preview_data.extend(&serialize(&self.psbt.unsigned_tx.version)); //version
-        let input_number = self.psbt.unsigned_tx.input.len();
-        preview_data.push(input_number as u8); //input number
-        preview_data.extend(&serialize(&self.psbt.unsigned_tx.lock_time)); //lock time
-        let mut sign_hash_type = Vec::new();
-        let len = EcdsaSighashType::All
-            .to_u32()
-            .consensus_encode(&mut sign_hash_type)
-            .unwrap();
-        debug_assert_eq!(len, sign_hash_type.len());
-        preview_data.extend(&sign_hash_type); //hash type
-        preview_data.extend(bigint_to_byte_vec(total_amount)); //total payment amount
-        preview_data.extend(bigint_to_byte_vec(fee)); //fee
-        let mut output_serialize = vec![];
-        for tx_out in self.psbt.unsigned_tx.output.iter() {
-            output_serialize.extend(serialize(tx_out));
+        if let Some(policy) = single_wallet.as_ref().filter(|_| !candidates.is_empty()) {
+            policy.send()?;
         }
-        let hash = &sha256_hash(&output_serialize);
-        preview_data.extend_from_slice(hash); //output hash
-        let display_number = self.preview_output.len() as u16;
-        preview_data.extend(display_number.to_be_bytes());
+        send_change_candidates(network_id, candidates, remaining)?;
 
-        //set 01 tag and length
-        preview_data.insert(0, preview_data.len() as u8);
-        preview_data.insert(0, 0x01);
-
-        //use local private key sign data
-        let key_manager_obj = KEY_MANAGER.lock();
-        let mut output_pareper_data = secp256k1_sign(&key_manager_obj.pri_key, &preview_data)?;
-        output_pareper_data.insert(0, output_pareper_data.len() as u8);
-        output_pareper_data.insert(0, 0x00);
-        output_pareper_data.extend(preview_data.iter());
-        let btc_prepare_apdu_vec = BtcApdu::btc_prepare(0x4B, 0x00, &output_pareper_data);
-        for temp_str in btc_prepare_apdu_vec {
-            ApduCheck::check_response(&send_apdu(temp_str)?)?;
-        }
-
-        let mut page_number = 0;
-        loop {
-            let mut outputs_data = if self.is_sign_message {
-                vec![0xFF, 0xFF]
+        let chunks = body.chunks(TRANSACTION_CHUNK_BYTES);
+        let last_chunk = chunks.len() - 1;
+        let key_manager = KEY_MANAGER.lock();
+        for (index, fragment) in chunks.enumerate() {
+            let final_chunk = index == last_chunk;
+            let phase = if final_chunk { 0x80 } else { 0x00 };
+            let index = index as u8;
+            let apdu = authenticated_transaction_chunk(
+                0x52,
+                index,
+                phase,
+                fragment,
+                &key_manager.pri_key,
+            )?;
+            let response = if final_chunk {
+                send_apdu_timeout(apdu, TIMEOUT_LONG)?
             } else {
-                self.serizalize_page_data(page_number, network)?
+                send_apdu(apdu)?
             };
-            //set 01 tag and length
-            outputs_data.insert(0, outputs_data.len() as u8);
-            outputs_data.insert(0, 0x01);
-            //use local private key sign data
-            let mut output_pareper_data = secp256k1_sign(&key_manager_obj.pri_key, &outputs_data)?;
-            output_pareper_data.insert(0, output_pareper_data.len() as u8);
-            output_pareper_data.insert(0, 0x00);
-            output_pareper_data.extend(outputs_data.iter());
-            let sign_confirm = if self.is_sign_message {
-                BtcApdu::btc_psbt_preview(&output_pareper_data, 0x80)
-            } else {
-                BtcApdu::btc_psbt_preview(&output_pareper_data, 0x00)
-            };
-            let response = &send_apdu_timeout(sign_confirm, TIMEOUT_LONG)?;
-            ApduCheck::check_response(response)?;
-            if response.len() > 4 {
-                let page_index = &response[..response.len() - 4];
-                page_number = u16::from_str_radix(page_index, 16)? as usize;
-            } else {
-                break;
+            if response.len() != 4 || !response.is_ascii() {
+                return Err(anyhow!("psbt_invalid_review_response"));
             }
+            ApduCheck::check_response(&response)?;
         }
-        if let Some(state) = state.as_mut() {
-            state.preview_confirmed = true;
-        }
+
+        *state = PreviewState::Confirmed(receipts);
         Ok(())
     }
 
@@ -677,177 +938,172 @@ impl<'a> PsbtSigner<'a> {
         }
     }
 
-    fn finalize_p2tr(&mut self, index: usize) {
-        let input = &mut self.psbt.inputs[index];
+    fn multisig_digest(&self, index: usize, witness_script: &Script) -> Result<Message> {
+        let digest = SighashCache::new(&self.psbt.unsigned_tx).segwit_signature_hash(
+            index,
+            witness_script,
+            self.prevouts[index].value,
+            EcdsaSighashType::All,
+        )?;
+        Ok(Message::from_slice(&digest[..])?)
+    }
 
-        if input.tap_key_sig.is_some() {
-            let mut witness = Witness::new();
-            witness.push(input.tap_key_sig.unwrap().to_vec());
-
-            if !input.tap_scripts.is_empty() {
-                let (control_block, script_leaf) = input.tap_scripts.first_key_value().unwrap();
-
-                let (script, _) = script_leaf;
-                witness.push(script.as_bytes().to_vec());
-                witness.push(control_block.serialize())
-            }
-
-            input.final_script_witness = Some(witness);
+    fn verify_final_multisig(&self, index: usize) -> Result<bool> {
+        let input = &self.psbt.inputs[index];
+        let output = &self.prevouts[index].script_pubkey;
+        let witness_script = input
+            .final_script_witness
+            .as_ref()
+            .and_then(|witness| witness.iter().last())
+            .map(|bytes| Script::from(bytes.to_vec()));
+        let is_nested = output.is_p2sh()
+            && witness_script
+                .as_ref()
+                .map_or(false, |script| script.to_v0_p2wsh().to_p2sh() == *output);
+        if !is_nested && !is_multisig_script_input(output, input) {
+            return Ok(false);
         }
+        if input.final_script_sig.is_none() && input.final_script_witness.is_none() {
+            return Ok(false);
+        }
+
+        let invalid = || anyhow!("psbt_invalid_final_multisig_input: input {}", index);
+        let script = witness_script.as_ref().ok_or_else(invalid)?;
+        let witness = input.final_script_witness.as_ref().ok_or_else(invalid)?;
+        let program = is_nested.then(|| script.to_v0_p2wsh());
+        let expected_scriptsig = program
+            .as_ref()
+            .map(|program| Builder::new().push_slice(program.as_bytes()).into_script());
+        if input.final_script_sig != expected_scriptsig
+            || input
+                .witness_script
+                .as_ref()
+                .map_or(false, |known| known != script)
+            || input
+                .redeem_script
+                .as_ref()
+                .map_or(false, |known| Some(known) != program.as_ref())
+            || input.ecdsa_hash_ty().ok() != Some(EcdsaSighashType::All)
+        {
+            return Err(invalid());
+        }
+        let spend = MultisigSpend::parse(output, script, program.as_ref()).ok_or_else(invalid)?;
+        let mut stack = witness.iter();
+        if witness.len() != spend.threshold + 2 || stack.next() != Some(&[][..]) {
+            return Err(invalid());
+        }
+        let secp = Secp256k1::verification_only();
+        let message = self.multisig_digest(index, script)?;
+        let mut keys = spend.keys.iter();
+        for raw in stack.take(spend.threshold) {
+            let signature = EcdsaSig::from_slice(raw).map_err(|_| invalid())?;
+            if signature.hash_ty != EcdsaSighashType::All
+                || !keys.any(|key| secp.verify_ecdsa(&message, &signature.sig, key).is_ok())
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(true)
+    }
+
+    fn finalize_p2wsh(&mut self, index: usize) -> Result<bool> {
+        let input = &self.psbt.inputs[index];
+        let spend =
+            Self::multisig_spend_for_signing(input, &self.prevouts[index].script_pubkey, index)?;
+        let message = self.multisig_digest(index, spend.witness_script)?;
+        let secp = Secp256k1::verification_only();
+        let signatures: Vec<_> = spend
+            .keys
+            .iter()
+            .filter_map(|key| {
+                let signature = input.partial_sigs.get(&PublicKey::new(*key))?;
+                (signature.hash_ty == EcdsaSighashType::All
+                    && secp.verify_ecdsa(&message, &signature.sig, key).is_ok())
+                .then_some(signature)
+            })
+            .take(spend.threshold)
+            .collect();
+        if signatures.len() != spend.threshold {
+            return Ok(false);
+        }
+        let mut witness = Witness::new();
+        witness.push([]);
+        for signature in signatures {
+            witness.push(signature.to_vec());
+        }
+        witness.push(spend.witness_script.as_bytes());
+        let redeem_sig = input
+            .redeem_script
+            .as_ref()
+            .map(|script| Builder::new().push_slice(script.as_bytes()).into_script());
+        let input = &mut self.psbt.inputs[index];
+        input.final_script_sig = redeem_sig;
+        input.final_script_witness = Some(witness);
+        Ok(true)
     }
 
     fn clear_finalized_input(&mut self, index: usize) {
         let input = &mut self.psbt.inputs[index];
-        input.tap_key_sig = None;
-        input.tap_scripts = BTreeMap::new();
-        input.tap_internal_key = None;
-        input.tap_merkle_root = None;
-        input.tap_script_sigs = BTreeMap::new();
-        input.partial_sigs = BTreeMap::new();
-        input.sighash_type = None;
-        input.redeem_script = None;
-        input.witness_script = None;
-        input.bip32_derivation = BTreeMap::new();
-        input.unknown = BTreeMap::new();
+        *input = Input {
+            non_witness_utxo: input.non_witness_utxo.take(),
+            witness_utxo: input.witness_utxo.take(),
+            final_script_sig: input.final_script_sig.take(),
+            final_script_witness: input.final_script_witness.take(),
+            unknown: std::mem::take(&mut input.unknown),
+            proprietary: std::mem::take(&mut input.proprietary),
+            ..Input::default()
+        };
     }
 
     fn hash160(input: &[u8]) -> hash160::Hash {
         Hash::hash(input)
     }
 
-    fn get_preview_output(&mut self) -> Result<()> {
-        let mut preview_output: Vec<TxOut> = vec![];
-
-        for tx_out in self.psbt.unsigned_tx.output.iter() {
-            //remove empty and op_return TxOut
-            if tx_out.script_pubkey.is_empty() || tx_out.script_pubkey.is_op_return() {
-                continue;
-            }
-            // P2WSH cannot be this single-key wallet's derived change output.
-            // Retain it in the preview so the applet can display the recipient.
-            let tx_out_script = &tx_out.script_pubkey;
-            if tx_out_script.is_v0_p2wsh() {
-                preview_output.push(tx_out.clone());
-                continue;
-            }
-            let address = if tx_out_script.is_p2pkh() {
-                let change_path =
-                    Self::get_change_index(self.network, constants::BTC_SEG_WIT_TYPE_LEGACY)?;
-                let pub_key = BtcAddress::get_pub_key(&change_path)?;
-                BtcAddress::from_public_key(
-                    &pub_key,
-                    self.network,
-                    constants::BTC_SEG_WIT_TYPE_LEGACY,
-                )?
-            } else if tx_out_script.is_v0_p2wpkh() {
-                let change_path =
-                    Self::get_change_index(self.network, constants::BTC_SEG_WIT_TYPE_VERSION_0)?;
-                let pub_key = BtcAddress::get_pub_key(&change_path)?;
-                BtcAddress::from_public_key(
-                    &pub_key,
-                    self.network,
-                    constants::BTC_SEG_WIT_TYPE_VERSION_0,
-                )?
-            } else if tx_out_script.is_p2sh() {
-                let change_path =
-                    Self::get_change_index(self.network, constants::BTC_SEG_WIT_TYPE_P2WPKH)?;
-                let pub_key = BtcAddress::get_pub_key(&change_path)?;
-                BtcAddress::from_public_key(
-                    &pub_key,
-                    self.network,
-                    constants::BTC_SEG_WIT_TYPE_P2WPKH,
-                )?
-            } else if tx_out_script.is_v1_p2tr() {
-                let change_path =
-                    Self::get_change_index(self.network, constants::BTC_SEG_WIT_TYPE_VERSION_1)?;
-                let pub_key = BtcAddress::get_pub_key(&change_path)?;
-                BtcAddress::from_public_key(
-                    &pub_key,
-                    self.network,
-                    constants::BTC_SEG_WIT_TYPE_VERSION_1,
-                )?
-            } else {
-                continue;
-            };
-            //remove change TxOut
-            let script_hex = Address::from_str(&address)?.script_pubkey().to_hex();
-            if script_hex.eq(&tx_out.script_pubkey.to_hex()) {
-                continue;
-            }
-            preview_output.push(tx_out.clone());
-        }
-        self.preview_output = preview_output;
-        Ok(())
-    }
-
     pub fn get_preview_info(&self) -> Result<(u64, u64, Vec<TxOut>)> {
-        let outputs = &self.preview_output;
-        let payment_total_amount = outputs.iter().map(|tx_out| tx_out.value).sum();
-        let input_total_amount: u64 = self.prevouts.iter().map(|tx_out| tx_out.value).sum();
-        let output_total_amount: u64 = self
-            .psbt
-            .unsigned_tx
-            .output
-            .iter()
-            .map(|tx_out| tx_out.value)
-            .sum();
-        let fee = input_total_amount - output_total_amount;
-        Ok((payment_total_amount, fee, outputs.clone()))
+        let (output_total, fee) = self.output_totals()?;
+        Ok((output_total, fee, self.psbt.unsigned_tx.output.clone()))
     }
 
-    fn get_page_indices(total_number: usize, page_number: usize) -> Result<(usize, usize)> {
-        let total_pages = (total_number + constants::BTC_PSBT_TRX_PER_PAGE_NUMBER - 1)
-            / constants::BTC_PSBT_TRX_PER_PAGE_NUMBER;
-        if page_number >= total_pages {
-            return Err(anyhow!("page_number_out_of_range"));
-        }
-        let start_index = page_number * constants::BTC_PSBT_TRX_PER_PAGE_NUMBER;
-        let end_index = usize::min(
-            total_number,
-            start_index + constants::BTC_PSBT_TRX_PER_PAGE_NUMBER,
-        ) - 1;
-
-        if start_index >= total_number {
-            Ok((total_number, total_number - 1))
-        } else if end_index >= total_number {
-            Ok((start_index, total_number - 1))
-        } else {
-            Ok((start_index, end_index))
-        }
+    fn output_totals(&self) -> Result<(u64, u64)> {
+        let sum_outputs = |outputs: &[TxOut]| {
+            outputs
+                .iter()
+                .try_fold(0u64, |sum, output| sum.checked_add(output.value))
+                .ok_or_else(|| anyhow!("psbt_amount_overflow"))
+        };
+        let output_total = sum_outputs(&self.psbt.unsigned_tx.output)?;
+        let input_total = sum_outputs(&self.prevouts)?;
+        let fee = input_total
+            .checked_sub(output_total)
+            .ok_or(CoinError::ImkeyInsufficientFunds)?;
+        Ok((output_total, fee))
     }
+}
 
-    fn serizalize_page_data(&self, page_number: usize, network: Network) -> Result<Vec<u8>> {
-        let preview_output = &self.preview_output;
-        let (start_index, end_index) = Self::get_page_indices(preview_output.len(), page_number)?;
-        let mut data = vec![];
-        data.extend((start_index as u16).to_be_bytes());
-        data.extend((end_index as u16).to_be_bytes());
-        for (index, output) in preview_output.iter().enumerate() {
-            if start_index <= index && end_index >= index {
-                let i_u16 = index as u16;
-                data.extend(i_u16.to_be_bytes());
-                data.extend(serialize(&output.value));
-                let address = Address::from_script(&output.script_pubkey, network)?;
-                let address_version = get_address_version(network, &address.to_string())?;
-                let script_bytes = serialize(&output.script_pubkey);
-                data.push((1 + script_bytes.len()) as u8);
-                data.push(address_version);
-                data.extend(script_bytes);
+fn tapleaf_signs_for_key(script: &Script, key: XOnlyPublicKey) -> bool {
+    let key = key.serialize();
+    let mut previous_key = false;
+    let mut checks_key = false;
+    for instruction in script.instructions() {
+        match instruction {
+            Err(_) | Ok(Instruction::Op(OP_CODESEPARATOR)) => return false,
+            Ok(Instruction::PushBytes(data)) => previous_key = data == key,
+            Ok(Instruction::Op(op)) => {
+                checks_key |=
+                    previous_key && matches!(op, OP_CHECKSIG | OP_CHECKSIGVERIFY | OP_CHECKSIGADD);
+                previous_key = false;
             }
         }
-
-        Ok(data)
     }
+    checks_key
+}
 
-    fn get_change_index(network: Network, segwit: &str) -> Result<String> {
-        let network = match network {
-            Network::Bitcoin => "MAINNET",
-            _ => "TESTNET",
-        };
-        let coin_info = coin_info_from_param("BITCOIN", network, segwit, "secp256k1")?;
-        let change_path = get_account_path(&coin_info.derivation_path)?;
-        Ok(change_path)
-    }
+fn is_single_checksig_leaf(script: &Script, key: XOnlyPublicKey) -> bool {
+    let bytes = script.as_bytes();
+    bytes.len() == 34
+        && bytes[0] == 32
+        && bytes[1..33] == key.serialize()
+        && bytes[33] == OP_CHECKSIG.to_u8()
 }
 
 pub fn sign_psbt(
@@ -873,9 +1129,7 @@ pub fn sign_psbt(
 
     let pub_keys = signer.get_pub_key()?;
 
-    signer.calc_tx_hash()?;
-
-    signer.get_preview_info()?;
+    signer.calc_tx_hash_with_keys(&pub_keys)?;
 
     signer.tx_preview(network)?;
 
@@ -896,7 +1150,7 @@ mod test {
     use crate::common::select_btc_applet;
     use crate::psbt::PsbtSigner;
     use bitcoin::consensus::Decodable;
-    use bitcoin::psbt::serialize::{Deserialize, Serialize};
+    use bitcoin::psbt::serialize::Deserialize;
     use bitcoin::psbt::Psbt;
     use bitcoin::schnorr::TapTweak;
     use bitcoin::util::bip32::DerivationPath;
@@ -922,20 +1176,20 @@ mod test {
         let mut reader = Cursor::new(Vec::<u8>::from_hex(&psbt_output.psbt).unwrap());
         let psbt = Psbt::consensus_decode(&mut reader).unwrap();
         let tx = psbt.extract_tx();
-        let sig = schnorr::SchnorrSig::from_slice(&tx.input[0].witness.to_vec()[0]).unwrap();
+        let _sig = schnorr::SchnorrSig::from_slice(&tx.input[0].witness.to_vec()[0]).unwrap();
 
         let data =
             Vec::<u8>::from_hex("3a66cf6ec1a87b10b86fa358baf64484bba8c61c9828e5cbe2eb8a3d4bbf190c")
                 .unwrap();
-        let msg = Message::from_slice(&data).unwrap();
+        let _msg = Message::from_slice(&data).unwrap();
         let x_pub_key = XOnlyPublicKey::from_slice(
             Vec::<u8>::from_hex("66f873ad53d80688c7739d0d268acd956366275004fdceab9e9fc30034a4229e")
                 .unwrap()
                 .as_slice(),
         )
         .unwrap();
-        let SECP256K1_ENGINE: secp256k1::Secp256k1<secp256k1::All> = secp256k1::Secp256k1::new();
-        let tweak_pub_key = x_pub_key.tap_tweak(&SECP256K1_ENGINE, None);
+        let secp256k1_engine: secp256k1::Secp256k1<secp256k1::All> = secp256k1::Secp256k1::new();
+        let _tweak_pub_key = x_pub_key.tap_tweak(&secp256k1_engine, None);
 
         // assert!(sig.sig.verify(&msg, &tweak_pub_key.0.to_inner()).is_ok());
     }
@@ -954,13 +1208,13 @@ mod test {
         let psbt = Psbt::consensus_decode(&mut reader).unwrap();
         let tx = psbt.extract_tx();
         let witness = tx.input[0].witness.to_vec();
-        let sig = schnorr::SchnorrSig::from_slice(&witness[0]).unwrap();
+        let _sig = schnorr::SchnorrSig::from_slice(&witness[0]).unwrap();
 
         let data =
             Vec::<u8>::from_hex("56b6c5fd09753fbbbeb8f530308e4f7d2f404e02da767f033e926d27fcc2f37e")
                 .unwrap();
-        let msg = Message::from_slice(&data).unwrap();
-        let x_pub_key = XOnlyPublicKey::from_slice(
+        let _msg = Message::from_slice(&data).unwrap();
+        let _x_pub_key = XOnlyPublicKey::from_slice(
             Vec::<u8>::from_hex("66f873ad53d80688c7739d0d268acd956366275004fdceab9e9fc30034a4229e")
                 .unwrap()
                 .as_slice(),
@@ -980,7 +1234,7 @@ mod test {
         bind_test();
 
         let raw_tx = "02000000054adc61444e5a4dd7021e52dc6f5adadd9a3286d346f5d9f023ebcde2af80a0ae0000000000ffffffff4adc61444e5a4dd7021e52dc6f5adadd9a3286d346f5d9f023ebcde2af80a0ae0100000000ffffffff12cc8049bf85b5e18cb2be8aa7aefc3afb8df4ec5c1f766750014cc95ca2dc130000000000ffffffff729e6570928cc65200f1d53def65a7934d2e9b543059d90598ed1d166af422010100000000ffffffffa126724475cd2f3252352b3543c8455c7999a8283883bd7a712a7d66609d92d80100000000ffffffff02409c00000000000022512036079c540758a51a86eeaf9e17668d4d8543d8b1b7e56fe2da0982c390c5655ef8fa0700000000002251209303a116174dd21ea473766659568ac24eb6b828c3ee998982d2ba070ea0615500000000";
-        let mut tx = Transaction::deserialize(&Vec::from_hex(&raw_tx).unwrap()).unwrap();
+        let tx = Transaction::deserialize(&Vec::from_hex(&raw_tx).unwrap()).unwrap();
 
         let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
         let fake_pub_key = secp256k1::PublicKey::from_slice(
@@ -1089,32 +1343,32 @@ mod test {
 
         signer.get_preview_info().unwrap();
 
-        signer.tx_preview(Network::Bitcoin).unwrap();
+        signer.tx_preview(Network::Testnet).unwrap();
 
         signer.sign(&pub_keys).unwrap();
 
         let tx = psbt.extract_tx();
 
-        let msg = Message::from_slice(
+        let _msg = Message::from_slice(
             &Vec::from_hex("f01ba76b329132e48188ad10d00791647ee6d2f7fee5ef397f3481993c898de3")
                 .unwrap(),
         )
         .unwrap();
-        let sig = Signature::from_slice(&tx.input[0].witness.to_vec()[0]).unwrap();
-        let pub_key = XOnlyPublicKey::from_slice(
+        let _sig = Signature::from_slice(&tx.input[0].witness.to_vec()[0]).unwrap();
+        let _pub_key = XOnlyPublicKey::from_slice(
             &Vec::from_hex("8f4ca6a7384f50a1fe00cba593d5a834b480c65692a76ae6202e1ce46cb1c233")
                 .unwrap(),
         )
         .unwrap();
         // assert!(sig.verify(&msg, &pub_key).is_ok());
 
-        let msg = Message::from_slice(
+        let _msg = Message::from_slice(
             &Vec::from_hex("d0691b5ac1b338b9341790ea69417cb454cf346a718342fb4a846dbb8ae142e8")
                 .unwrap(),
         )
         .unwrap();
-        let sig = Signature::from_slice(&tx.input[1].witness.to_vec()[0]).unwrap();
-        let pub_key = XOnlyPublicKey::from_slice(
+        let _sig = Signature::from_slice(&tx.input[1].witness.to_vec()[0]).unwrap();
+        let _pub_key = XOnlyPublicKey::from_slice(
             &Vec::from_hex("9303a116174dd21ea473766659568ac24eb6b828c3ee998982d2ba070ea06155")
                 .unwrap(),
         )

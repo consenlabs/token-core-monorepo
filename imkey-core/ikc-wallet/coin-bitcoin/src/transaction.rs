@@ -1,9 +1,18 @@
 use crate::btc_kin_address::{AddressTrait, BtcKinAddress, ImkeyPublicKey};
-use crate::common::{ensure_p2wsh_version, get_address_version, get_utxo_pub_key, TxSignResult};
+use crate::change_candidates::{
+    bitcoin_network_id, canonical_change_path, send_change_candidates, SingleWalletChange,
+    MAX_CHANGE_CANDIDATES,
+};
+use crate::common::{
+    btc_applet_version_at_least, ensure_p2wsh_version, ensure_transaction_preview_version,
+    get_address_version, get_utxo_pub_key, TxSignResult,
+};
+use crate::input_proof::{check_previous_output, segwit_sign_apdu, send_input_proof, InputReceipt};
 use crate::network::BtcKinNetwork;
 use crate::Result;
+use anyhow::anyhow;
 use bitcoin::blockdata::{opcodes, script::Builder};
-use bitcoin::consensus::{serialize, Encodable};
+use bitcoin::consensus::{deserialize, serialize, Encodable};
 use bitcoin::hashes::hex::FromHex;
 use bitcoin::schnorr::UntweakedPublicKey;
 use bitcoin::util::taproot::TapTweakHash;
@@ -29,7 +38,7 @@ use secp256k1::ecdsa::Signature;
 use secp256k1::PublicKey;
 use std::str::FromStr;
 
-const MODERN_APDU_MIN_VERSION: &str = "1.6.00";
+const MODERN_APDU_MIN_VERSION: (u32, u32, u32) = (1, 6, 0);
 
 //The address version set supported by bitcoin applet versions lower than 1.6.00
 const VALID_ADDRESS_VERSIONS: [u8; 7] = [0, 111, 5, 196, 113, 30, 22];
@@ -53,6 +62,15 @@ pub struct BtcTransaction {
     pub chain_type: String,
 }
 
+fn device_compact_ecdsa(response: &str) -> Result<[u8; 64]> {
+    ApduCheck::check_response(response)?;
+    let mut bytes = [0u8; 68];
+    hex::decode_to_slice(response, &mut bytes).map_err(|_| CoinError::MissingSignature)?;
+    let mut compact = [0u8; 64];
+    compact.copy_from_slice(&bytes[1..65]);
+    Ok(compact)
+}
+
 impl BtcTransaction {
     pub fn sign_transaction(
         &self,
@@ -62,35 +80,73 @@ impl BtcTransaction {
         extra_data: Option<&str>,
         seg_wit: &str,
     ) -> Result<TxSignResult> {
-        //path check
-        check_path_validity(path)?;
+        self.sign_transaction_with_previous_transactions(
+            network,
+            path,
+            change_idx,
+            extra_data,
+            seg_wit,
+            &[],
+        )
+    }
 
-        //check uxto number
-        if &self.unspents.len() > &MAX_UTXO_NUMBER {
+    pub fn sign_transaction_with_previous_transactions(
+        &self,
+        network: &str,
+        path: &str,
+        change_idx: Option<u32>,
+        extra_data: Option<&str>,
+        seg_wit: &str,
+        previous_transactions: &[Vec<u8>],
+    ) -> Result<TxSignResult> {
+        check_path_validity(path)?;
+        if self.unspents.len() > MAX_UTXO_NUMBER {
             return Err(CoinError::ImkeyExceededMaxUtxoNumber.into());
         }
 
-        //calc utxo total amount
-        if self.get_total_amount() < self.amount {
+        let is_bitcoin = self.chain_type.eq_ignore_ascii_case("BITCOIN");
+        if self.chain_type.eq_ignore_ascii_case("DOGECOIN") {
+            if !seg_wit.is_empty() && !seg_wit.eq_ignore_ascii_case("NONE") {
+                return Err(CoinError::InvalidUtxo.into());
+            }
+            for utxo in &self.unspents {
+                if !Script::from_str(&utxo.script_pubkey)?.is_p2pkh() {
+                    return Err(CoinError::InvalidUtxo.into());
+                }
+            }
+        }
+        if !is_bitcoin && self.get_total_amount() < self.amount {
             return Err(CoinError::ImkeyInsufficientFunds.into());
         }
-
-        //get current btc applet version
         let btc_version = get_btc_apple_version()?;
-        // P2WSH must not be confirmed on an applet that displays it as Taproot.
-        // Preserve existing handling for addresses this parser cannot decode.
-        let is_p2wsh_recipient = if let Ok(recipient) = BtcKinAddress::from_str(&self.to) {
-            let script = recipient.script_pubkey();
-            ensure_p2wsh_version(&script, &btc_version)?;
-            script.is_v0_p2wsh()
+        let bitcoin_inputs = if is_bitcoin {
+            ensure_transaction_preview_version(&btc_version)?;
+            let inputs = self.validate_bitcoin_inputs(previous_transactions)?;
+            let required = self
+                .amount
+                .checked_add(self.fee)
+                .ok_or(CoinError::ImkeyInsufficientFunds)?;
+            let total = self
+                .unspents
+                .iter()
+                .try_fold(0u64, |sum, utxo| sum.checked_add(utxo.amount))
+                .ok_or(CoinError::InvalidUtxo)?;
+            if total < required {
+                return Err(CoinError::ImkeyInsufficientFunds.into());
+            }
+            Some(inputs)
         } else {
-            false
+            if let Ok(recipient) = BtcKinAddress::from_str(&self.to) {
+                ensure_p2wsh_version(&recipient.script_pubkey(), &btc_version)?;
+            }
+            None
         };
 
         //utxo address verify
         let utxo_pub_key_vec = get_utxo_pub_key(&self.unspents)?;
 
-        let output = self.tx_output(change_idx, &path, network, seg_wit, extra_data)?;
+        let (output, change) =
+            self.tx_outputs_with_change(change_idx, path, network, seg_wit, extra_data)?;
 
         let mut tx_to_sign = Transaction {
             version: 1i32,
@@ -99,16 +155,53 @@ impl BtcTransaction {
             output,
         };
 
-        // P2WSH recipients already passed the numeric version check, including
-        // versions such as 1.10.0 that sort below the threshold as strings.
-        let use_modern_apdu = is_p2wsh_recipient || btc_version.as_str() >= MODERN_APDU_MIN_VERSION;
-        self.calc_tx_hash_with_apdu_mode(&mut tx_to_sign, use_modern_apdu)?;
+        let use_modern_apdu = btc_applet_version_at_least(&btc_version, MODERN_APDU_MIN_VERSION);
+        let receipts = if let Some(inputs) = bitcoin_inputs {
+            let mut receipts = Vec::with_capacity(inputs.len());
+            for (index, (outpoint, previous_tx)) in inputs.iter().enumerate() {
+                if !previous_tx.output[outpoint.vout as usize]
+                    .script_pubkey
+                    .is_p2pkh()
+                {
+                    tx_to_sign.version = 2;
+                }
+                receipts.push(send_input_proof(
+                    inputs.len(),
+                    index,
+                    *outpoint,
+                    Sequence::MAX,
+                    previous_tx,
+                )?);
+            }
+            let network_id = bitcoin_network_id(network_convert(network))?;
+            let candidate = change.and_then(|(index, path)| {
+                // The API may have uppercased the existing input derivation path.
+                let path = path.to_ascii_lowercase().parse().ok()?;
+                canonical_change_path(
+                    &path,
+                    &tx_to_sign.output[index].script_pubkey,
+                    network_id,
+                    true,
+                )
+                .map(|path| (index, path))
+            });
+            self.send_single_wallet_change(
+                network_convert(network),
+                &inputs,
+                &utxo_pub_key_vec,
+                candidate,
+            )?;
+            Some(receipts)
+        } else {
+            self.calc_tx_hash_with_apdu_mode(&mut tx_to_sign, use_modern_apdu)?;
+            None
+        };
 
-        //Compatible with Legacy and Nested Segwit transactions without upgrading btc apples
         if use_modern_apdu {
             self.tx_preview(&tx_to_sign, network)?;
             for (idx, utxo) in self.unspents.iter().enumerate() {
                 let script = Script::from_str(&utxo.script_pubkey)?;
+                let receipt = receipts.as_ref().map(|receipts| &receipts[idx]);
                 if script.is_p2pkh() {
                     self.sign_p2pkh_input(idx, &utxo_pub_key_vec[idx], &mut tx_to_sign)?;
                 } else if script.is_p2sh() {
@@ -116,9 +209,10 @@ impl BtcTransaction {
                         idx,
                         &utxo_pub_key_vec[idx],
                         &mut tx_to_sign,
+                        receipt,
                     )?;
                 } else if script.is_v0_p2wpkh() {
-                    self.sign_p2wpkh_input(idx, &utxo_pub_key_vec[idx], &mut tx_to_sign)?;
+                    self.sign_p2wpkh_input(idx, &utxo_pub_key_vec[idx], &mut tx_to_sign, receipt)?;
                 } else if script.is_v1_p2tr() {
                     self.sign_p2tr_input(
                         idx,
@@ -147,6 +241,7 @@ impl BtcTransaction {
                             idx,
                             &utxo_pub_key_vec[idx],
                             &mut tx_to_sign,
+                            None,
                         )?;
                     }
                 } else {
@@ -165,6 +260,82 @@ impl BtcTransaction {
             tx_hash: tx_to_sign.txid().to_hex(),
             wtx_id: tx_to_sign.wtxid().to_hex(),
         })
+    }
+
+    pub(crate) fn send_single_wallet_change(
+        &self,
+        network: bitcoin::Network,
+        inputs: &[(OutPoint, Transaction)],
+        pub_keys: &[String],
+        mut candidate: Option<(usize, String)>,
+    ) -> Result<()> {
+        if let Some((_, path)) = candidate.as_ref() {
+            let policy = SingleWalletChange::from_inputs(
+                network,
+                self.unspents.iter().zip(inputs).zip(pub_keys).map(
+                    |((utxo, (outpoint, previous)), key)| {
+                        (
+                            utxo.derive_path.as_str(),
+                            &previous.output[outpoint.vout as usize].script_pubkey,
+                            key.as_str(),
+                        )
+                    },
+                ),
+            );
+            match policy {
+                Some(policy) if policy.allows(path) => policy.send()?,
+                _ => candidate = None,
+            }
+        }
+        send_change_candidates(
+            bitcoin_network_id(network)?,
+            candidate,
+            MAX_CHANGE_CANDIDATES,
+        )
+    }
+
+    pub(crate) fn validate_bitcoin_inputs(
+        &self,
+        previous_transactions: &[Vec<u8>],
+    ) -> Result<Vec<(OutPoint, Transaction)>> {
+        if self.unspents.is_empty() || previous_transactions.len() != self.unspents.len() {
+            return Err(anyhow!("btc_requires_one_previous_transaction_per_input"));
+        }
+
+        self.unspents
+            .iter()
+            .zip(previous_transactions)
+            .enumerate()
+            .map(|(index, (utxo, raw))| {
+                if raw.is_empty() {
+                    return Err(anyhow!("btc_missing_previous_transaction: input {}", index));
+                }
+                let previous_tx: Transaction = deserialize(raw).map_err(|error| {
+                    anyhow!(
+                        "btc_invalid_previous_transaction: input {}: {}",
+                        index,
+                        error
+                    )
+                })?;
+                let outpoint = OutPoint {
+                    txid: bitcoin::Txid::from_str(&utxo.txhash)?,
+                    vout: utxo.vout,
+                };
+                let previous_output = check_previous_output(&previous_tx, outpoint, index)?;
+                let script = Script::from_str(&utxo.script_pubkey)?;
+                let address_script = BtcKinAddress::from_str(&utxo.address)?.script_pubkey();
+                if previous_output.value != utxo.amount
+                    || previous_output.script_pubkey != script
+                    || previous_output.script_pubkey != address_script
+                {
+                    return Err(anyhow!(
+                        "btc_previous_transaction_output_mismatch: input {}",
+                        index
+                    ));
+                }
+                Ok((outpoint, previous_tx))
+            })
+            .collect()
     }
 
     pub fn sign_p2pkh_inputs(
@@ -207,17 +378,12 @@ impl BtcTransaction {
                     self.unspents.get(y).unwrap().derive_path.as_str(),
                 );
                 //sign data
-                let btc_sign_apdu_return = send_apdu(btc_sign_apdu)?;
-                ApduCheck::check_response(&btc_sign_apdu_return)?;
-                let btc_sign_apdu_return =
-                    &btc_sign_apdu_return[..btc_sign_apdu_return.len() - 4].to_string();
-                let sign_result_str =
-                    btc_sign_apdu_return[2..btc_sign_apdu_return.len() - 2].to_string();
-
+                let response = send_apdu(btc_sign_apdu)?;
+                let signature = device_compact_ecdsa(&response)?;
                 lock_script_ver.push(self.build_unlock_script(
-                    sign_result_str.as_str(),
+                    &hex::encode(signature),
                     utxo_pub_key_vec.get(y).unwrap(),
-                )?)
+                )?);
             }
         }
         let mut txinputs: Vec<TxIn> = Vec::new();
@@ -243,6 +409,16 @@ impl BtcTransaction {
         pub_key: &str,
         transaction: &mut Transaction,
     ) -> Result<()> {
+        self.sign_p2pkh_input_after_preview(idx, pub_key, transaction, 0x46)
+    }
+
+    pub(crate) fn sign_p2pkh_input_after_preview(
+        &self,
+        idx: usize,
+        pub_key: &str,
+        transaction: &mut Transaction,
+        prepare_ins: u8,
+    ) -> Result<()> {
         let mut input_data_vec = vec![];
         for (x, temp_utxo) in self.unspents.iter().enumerate() {
             let mut temp_serialize_txin = TxIn {
@@ -261,7 +437,8 @@ impl BtcTransaction {
 
             input_data_vec.extend_from_slice(serialize(&temp_serialize_txin).as_slice());
         }
-        let btc_perpare_apdu_list = BtcApdu::btc_single_utxo_sign_prepare(0x46, &input_data_vec);
+        let btc_perpare_apdu_list =
+            BtcApdu::btc_single_utxo_sign_prepare(prepare_ins, &input_data_vec);
         for apdu in btc_perpare_apdu_list {
             ApduCheck::check_response(&send_apdu(apdu)?)?;
         }
@@ -272,16 +449,9 @@ impl BtcTransaction {
             self.unspents.get(idx).unwrap().derive_path.as_str(),
         );
 
-        let btc_sign_apdu_return = send_apdu(btc_sign_apdu)?;
-        ApduCheck::check_response(&btc_sign_apdu_return)?;
-        let btc_sign_apdu_return =
-            &btc_sign_apdu_return[..btc_sign_apdu_return.len() - 4].to_string();
-        let sign_result_str = btc_sign_apdu_return[2..btc_sign_apdu_return.len() - 2].to_string();
-
-        let mut signature_obj = Signature::from_compact(&hex::decode(&sign_result_str)?)?;
-        signature_obj.normalize_s();
-
-        let script_sig = self.build_unlock_script(sign_result_str.as_str(), pub_key)?;
+        let response = send_apdu(btc_sign_apdu)?;
+        let signature = device_compact_ecdsa(&response)?;
+        let script_sig = self.build_unlock_script(&hex::encode(signature), pub_key)?;
         let tx_in = TxIn {
             previous_output: OutPoint {
                 txid: bitcoin::hash_types::Txid::from_hex(self.unspents[idx].txhash.as_str())?,
@@ -296,11 +466,12 @@ impl BtcTransaction {
         Ok(())
     }
 
-    fn sign_p2sh_nested_p2wpkh_input(
+    pub(crate) fn sign_p2sh_nested_p2wpkh_input(
         &self,
         idx: usize,
         pub_key: &str,
         transaction: &mut Transaction,
+        receipt: Option<&InputReceipt>,
     ) -> Result<()> {
         let unspent = self.unspents.get(idx).expect("get_utxo_fail ");
         let txin = TxIn {
@@ -324,11 +495,7 @@ impl BtcTransaction {
         let script = script.p2wpkh_script_code().expect("must be v0_p2wpkh");
         data.extend(serialize(&script).iter());
         //amount
-        let mut utxo_amount = num_bigint::BigInt::from(unspent.amount).to_signed_bytes_le();
-        while utxo_amount.len() < 8 {
-            utxo_amount.push(0x00);
-        }
-        data.extend(utxo_amount.iter());
+        data.extend(unspent.amount.to_le_bytes());
         //set sequence
         data.extend(hex::decode("FFFFFFFF").unwrap());
         //set length
@@ -340,18 +507,10 @@ impl BtcTransaction {
         address_data.extend_from_slice(sign_path);
         data.extend(address_data.iter());
 
-        let sign_apdu = if idx == (self.unspents.len() - 1) {
-            BtcApdu::btc_segwit_sign(true, 0x01, data)
-        } else {
-            BtcApdu::btc_segwit_sign(false, 0x01, data)
-        };
-        let sign_apdu_return_data = send_apdu(sign_apdu)?;
-        ApduCheck::check_response(&sign_apdu_return_data)?;
-
-        //build signature obj
-        let sign_result_vec =
-            Vec::from_hex(&sign_apdu_return_data[2..sign_apdu_return_data.len() - 6]).unwrap();
-        let mut signature_obj = Signature::from_compact(sign_result_vec.as_slice())?;
+        let last_input = idx == self.unspents.len() - 1;
+        let sign_apdu = segwit_sign_apdu(last_input, data, receipt)?;
+        let response = send_apdu(sign_apdu)?;
+        let mut signature_obj = Signature::from_compact(&device_compact_ecdsa(&response)?)?;
         signature_obj.normalize_s();
         //generator der sign data
         let mut sign_result_vec = signature_obj.serialize_der().to_vec();
@@ -377,6 +536,7 @@ impl BtcTransaction {
         idx: usize,
         pub_key: &str,
         transaction: &mut Transaction,
+        receipt: Option<&InputReceipt>,
     ) -> Result<()> {
         let unspent = self.unspents.get(idx).expect("get_utxo_fail");
         let txin = TxIn {
@@ -401,11 +561,7 @@ impl BtcTransaction {
             .expect("must be v0_p2wpkh");
         data.extend(serialize(&script).iter());
         //amount
-        let mut utxo_amount = num_bigint::BigInt::from(unspent.amount).to_signed_bytes_le();
-        while utxo_amount.len() < 8 {
-            utxo_amount.push(0x00);
-        }
-        data.extend(utxo_amount.iter());
+        data.extend(unspent.amount.to_le_bytes());
         //set sequence
         data.extend(hex::decode("FFFFFFFF").unwrap());
         //set length
@@ -417,17 +573,10 @@ impl BtcTransaction {
         address_data.extend_from_slice(sign_path);
         data.extend(address_data.iter());
 
-        let sign_apdu = if idx == (self.unspents.len() - 1) {
-            BtcApdu::btc_segwit_sign(true, 0x01, data)
-        } else {
-            BtcApdu::btc_segwit_sign(false, 0x01, data)
-        };
-        let sign_apdu_return_data = send_apdu(sign_apdu)?;
-        ApduCheck::check_response(&sign_apdu_return_data)?;
-        //build signature obj
-        let sign_result_vec =
-            Vec::from_hex(&sign_apdu_return_data[2..sign_apdu_return_data.len() - 6]).unwrap();
-        let mut signature_obj = Signature::from_compact(sign_result_vec.as_slice())?;
+        let last_input = idx == self.unspents.len() - 1;
+        let sign_apdu = segwit_sign_apdu(last_input, data, receipt)?;
+        let response = send_apdu(sign_apdu)?;
+        let mut signature_obj = Signature::from_compact(&device_compact_ecdsa(&response)?)?;
         signature_obj.normalize_s();
         //generator der sign data
         let mut sign_result_vec = signature_obj.serialize_der().to_vec();
@@ -483,8 +632,11 @@ impl BtcTransaction {
         let sign_result = send_apdu(sign_apdu)?;
         ApduCheck::check_response(&sign_result)?;
 
-        let sign_bytes = hex_to_bytes(&sign_result[2..(sign_result.len() - 4)])?;
-        let witness = Witness::from_vec(vec![sign_bytes]);
+        let sign_bytes = hex::decode(sign_result)?;
+        if sign_bytes.len() != 67 || sign_bytes[0] != 64 {
+            return Err(CoinError::MissingSignature.into());
+        }
+        let witness = Witness::from_vec(vec![sign_bytes[1..65].to_vec()]);
         transaction.input.push(TxIn {
             previous_output: OutPoint {
                 txid: bitcoin::hash_types::Txid::from_hex(&unspent.txhash)?,
@@ -551,47 +703,50 @@ impl BtcTransaction {
         seg_wit: &str,
         extra_data: Option<&str>,
     ) -> Result<Vec<TxOut>> {
-        let mut outputs = vec![];
-        //to output
-        outputs.push(self.build_send_to_output());
-        //change output
-        if self.get_change_amount() >= MIN_NONDUST_OUTPUT {
-            let change_script = if let Some(change_address_index) = change_idx {
-                let change_path = format!(
-                    "{}{}{}",
-                    get_account_path(change_path)?,
-                    "/1/",
-                    change_address_index
-                );
-                let pub_key = ImkeyPublicKey::get_pub_key(&change_path)?;
-                let network = BtcKinNetwork::find_by_coin(&self.chain_type, network);
-                if network.is_none() {
-                    return Err(CommonError::MissingNetwork.into());
-                }
+        self.tx_outputs_with_change(change_idx, change_path, network, seg_wit, extra_data)
+            .map(|(outputs, _)| outputs)
+    }
 
-                let change_address =
-                    BtcKinAddress::from_public_key(&pub_key, network.unwrap(), seg_wit)?;
-                change_address.script_pubkey()
-                // let change_address = Address::from_str(&change_address)?;
-                // change_address.script_pubkey()
+    fn tx_outputs_with_change(
+        &self,
+        change_idx: Option<u32>,
+        change_path: &str,
+        network: &str,
+        seg_wit: &str,
+        extra_data: Option<&str>,
+    ) -> Result<(Vec<TxOut>, Option<(usize, String)>)> {
+        let mut outputs = vec![self.build_send_to_output()];
+        let mut change = None;
+        let change_amount = self.get_change_amount();
+        if change_amount >= MIN_NONDUST_OUTPUT {
+            let (script_pubkey, path) = if let Some(index) = change_idx {
+                let path = format!("{}/1/{}", get_account_path(change_path)?, index);
+                let pub_key = ImkeyPublicKey::get_pub_key(&path)?;
+                let network = BtcKinNetwork::find_by_coin(&self.chain_type, network)
+                    .ok_or(CommonError::MissingNetwork)?;
+                let address = BtcKinAddress::from_public_key(&pub_key, network, seg_wit)?;
+                (address.script_pubkey(), path)
             } else {
-                BtcKinAddress::from_str(&self.unspents[0].address.to_string())?.script_pubkey()
+                let first_input = &self.unspents[0];
+                let address = BtcKinAddress::from_str(&first_input.address)?;
+                (address.script_pubkey(), first_input.derive_path.clone())
             };
+            change = Some((outputs.len(), path));
             outputs.push(TxOut {
-                value: self.get_change_amount(),
-                script_pubkey: change_script,
+                value: change_amount,
+                script_pubkey,
             });
         }
-        //add the op_return
-        if extra_data.is_some() {
-            let op_return = hex_to_bytes(extra_data.unwrap())?;
+
+        if let Some(extra_data) = extra_data {
+            let op_return = hex_to_bytes(extra_data)?;
             if op_return.len() > MAX_OPRETURN_SIZE {
                 return Err(CoinError::ImkeySdkIllegalArgument.into());
             }
-            outputs.push(self.build_op_return_output(&op_return))
+            outputs.push(self.build_op_return_output(&op_return));
         }
 
-        Ok(outputs)
+        Ok((outputs, change))
     }
 
     pub fn calc_tx_hash(
@@ -599,7 +754,10 @@ impl BtcTransaction {
         transaction: &mut Transaction,
         btc_applet_version: &str,
     ) -> Result<()> {
-        self.calc_tx_hash_with_apdu_mode(transaction, btc_applet_version >= MODERN_APDU_MIN_VERSION)
+        self.calc_tx_hash_with_apdu_mode(
+            transaction,
+            btc_applet_version_at_least(btc_applet_version, MODERN_APDU_MIN_VERSION),
+        )
     }
 
     fn calc_tx_hash_with_apdu_mode(
@@ -665,8 +823,13 @@ impl BtcTransaction {
         output_serialize_data.remove(4);
         output_serialize_data.insert(4, self.unspents.len() as u8);
 
-        //add fee amount
-        output_serialize_data.extend(bigint_to_byte_vec(self.fee));
+        // BTC firmware computes the fee from the verified previous transactions.
+        // Preserve the eight-byte slot in the existing transaction layout.
+        if self.chain_type.eq_ignore_ascii_case("BITCOIN") {
+            output_serialize_data.extend([0u8; 8]);
+        } else {
+            output_serialize_data.extend(bigint_to_byte_vec(self.fee));
+        }
 
         //add address version
         let network = network_convert(network);
@@ -753,14 +916,13 @@ impl BtcTransaction {
 mod tests {
     use crate::transaction::{BtcTransaction, Utxo};
     use bitcoin::psbt::serialize::Deserialize;
-    use bitcoin::{Address, Network, Transaction};
+    use bitcoin::Transaction;
     use bitcoin_hashes::hex::ToHex;
     use hex::FromHex;
     use ikc_common::utility::hex_to_bytes;
     use ikc_device::device_binding::bind_test;
     use secp256k1::schnorr::Signature;
     use secp256k1::{Message, Secp256k1, XOnlyPublicKey};
-    use std::str::FromStr;
 
     #[test]
     fn test_sign_p2pkh() {
@@ -841,7 +1003,7 @@ mod tests {
     fn test_sign_p2wpkh() {
         bind_test();
 
-        let extra_data = Vec::from_hex("1234").unwrap();
+        let _extra_data = Vec::from_hex("1234").unwrap();
         let utxos = vec![
             Utxo {
                 txhash: "c2ceb5088cf39b677705526065667a3992c68cc18593a9af12607e057672717f"
