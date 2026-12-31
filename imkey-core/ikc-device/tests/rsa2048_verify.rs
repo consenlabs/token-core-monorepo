@@ -46,6 +46,9 @@ const REQUIRED_APPLET_VERSION: &str = "1.1.00";
 const DEFAULT_TIMEOUT_SEC: i32 = 30;
 /// Extended APDU timeout (seconds) for on-chip RSA-2048 keypair generation
 const KEYGEN_TIMEOUT_SEC: i32 = 120;
+const APDU_SELECT_ISD: &str = "00A4040000";
+const APDU_COS_GET_AVAILABLE_MEMORY: &str = "80CB800005DFFF02814600";
+const COS_AVAILABLE_MEMORY_BYTES: usize = 12;
 
 // APDU constants matching ConstantsRsaVerify.java
 const CLA: u8 = 0x80;
@@ -100,6 +103,30 @@ struct ApduResp {
     data: Vec<u8>,
     sw: u16,
     elapsed_ms: f64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CosRemainingSpace {
+    ram_cod_bytes: u32,
+    ram_cor_bytes: u32,
+    rom_nvm_bytes: u32,
+}
+
+fn parse_cos_remaining_space(resp: &ApduResp) -> Result<CosRemainingSpace> {
+    if resp.sw != 0x9000 || resp.data.len() != COS_AVAILABLE_MEMORY_BYTES {
+        bail!(
+            "GET AVAILABLE MEMORY: SW={:04X}, expected {} data bytes, got {}, data={}",
+            resp.sw,
+            COS_AVAILABLE_MEMORY_BYTES,
+            resp.data.len(),
+            hex::encode_upper(&resp.data)
+        );
+    }
+    Ok(CosRemainingSpace {
+        ram_cod_bytes: u32::from_be_bytes(resp.data[0..4].try_into().unwrap()),
+        ram_cor_bytes: u32::from_be_bytes(resp.data[4..8].try_into().unwrap()),
+        rom_nvm_bytes: u32::from_be_bytes(resp.data[8..12].try_into().unwrap()),
+    })
 }
 
 fn target_aid() -> String {
@@ -188,6 +215,21 @@ fn transmit(apdu_hex: &str, timeout_sec: i32) -> Result<ApduResp> {
         sw,
         elapsed_ms,
     })
+}
+
+fn step_read_cos_remaining_space() -> Result<(CosRemainingSpace, Vec<u8>, f64)> {
+    connect_hid_once()?;
+    let select = transmit(APDU_SELECT_ISD, DEFAULT_TIMEOUT_SEC)?;
+    if select.sw != 0x9000 {
+        bail!(
+            "SELECT ISD: SW={:04X}, data={}",
+            select.sw,
+            hex::encode_upper(&select.data)
+        );
+    }
+    let resp = transmit(APDU_COS_GET_AVAILABLE_MEMORY, DEFAULT_TIMEOUT_SEC)?;
+    let space = parse_cos_remaining_space(&resp)?;
+    Ok((space, resp.data, resp.elapsed_ms))
 }
 
 fn select_verify_applet() -> Result<()> {
@@ -1192,6 +1234,48 @@ fn verify_persistence_signature(slot: u8, evidence: &SlotEvidence) -> Result<()>
 // -----------------------------------------------------------------------------
 
 #[test]
+fn test_offline_cos_remaining_space_parser() {
+    assert_eq!(APDU_SELECT_ISD, "00A4040000");
+    assert_eq!(APDU_COS_GET_AVAILABLE_MEMORY, "80CB800005DFFF02814600");
+
+    let response = |sw, data: Vec<u8>| ApduResp {
+        data,
+        sw,
+        elapsed_ms: 0.0,
+    };
+    for (data, expected) in [
+        ("00000C8B00000C8B00005D84", (3211, 3211, 23940)),
+        ("00001000000010000001E000", (4096, 4096, 122880)),
+    ] {
+        let space = parse_cos_remaining_space(&response(0x9000, hex::decode(data).unwrap()))
+            .expect("valid COS memory response");
+        assert_eq!(
+            (
+                space.ram_cod_bytes,
+                space.ram_cor_bytes,
+                space.rom_nvm_bytes
+            ),
+            expected
+        );
+    }
+
+    for (sw, data) in [
+        (0x6985, vec![0xAB; 12]),
+        (0x6982, vec![0xAB; 12]),
+        (0x9000, vec![0xAB; 6]),
+        (0x9000, vec![0xAB; 11]),
+        (0x9000, vec![0xAB; 13]),
+    ] {
+        let error = parse_cos_remaining_space(&response(sw, data.clone()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("SW={sw:04X}")), "{}", error);
+        assert!(error.contains(&format!("got {}", data.len())), "{}", error);
+        assert!(error.contains(&hex::encode_upper(data)), "{}", error);
+    }
+}
+
+#[test]
 fn test_offline_rsa2048_crt_and_apdu_codec() {
     let mat = generate_rsa2048_crt_material().expect("RSA-2048 CRT material generation failed");
     assert_eq!(mat.p.len(), 128);
@@ -1581,6 +1665,23 @@ fn test_device_09_export_generated_rsa2048_signature() -> Result<()> {
         "[PASS] COS signature verified; altered message rejected ({elapsed_ms:.1} ms signing RTT)"
     );
     println!("[PASS] Signature sample exported to {}", output.display());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires physical imKey Pro (queries COS ISD available RAM and ROM/NVM)"]
+fn test_device_10_read_cos_remaining_space() -> Result<()> {
+    let _card = lock_card_for_test();
+    let (space, data, elapsed_ms) = step_read_cos_remaining_space()?;
+    println!("COS available memory response: {}", hex::encode_upper(data));
+    println!("GET AVAILABLE MEMORY RTT: {elapsed_ms:.2} ms");
+    for (label, bytes) in [
+        ("RAM COD", space.ram_cod_bytes),
+        ("RAM COR", space.ram_cor_bytes),
+        ("ROM/NVM", space.rom_nvm_bytes),
+    ] {
+        println!("{label}: {bytes} B ({:.2} KB)", bytes as f64 / 1024.0);
+    }
     Ok(())
 }
 

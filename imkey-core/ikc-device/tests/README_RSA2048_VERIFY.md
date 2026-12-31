@@ -14,7 +14,7 @@
 cargo test --locked -p ikc-device --test rsa2048_verify -- --nocapture
 ```
 
-离线用例检查 RSA 参考签名、APDU 格式、P-256 向量结构以及断电快照的读写格式。OpenSSL CLI 可选。未安装时，真机测试使用内置 P-256 固定向量。
+离线用例检查 RSA 参考签名、APDU 格式、COS 剩余空间响应解析、P-256 向量结构以及断电快照的读写格式。OpenSSL CLI 可选。未安装时，真机测试使用内置 P-256 固定向量。
 
 ## 真机验收
 
@@ -50,7 +50,11 @@ openssl dgst -sha256 -verify public-key.pem -signature signature.bin message.txt
 
 ## 分项与诊断
 
+第 10 项直接查询 COS ISD 的剩余空间，包括临时 RAM COD（取消选择时清除）、RAM COR（重置时清除）和持久化 ROM/NVM（EEPROM）空间，输出原始响应及字节数、KB 和往返时间。此项无需预先安装或选中 `RsaVerifyApplet`，但需要连接 imKey Pro。
+
 ```powershell
+# COS ISD 剩余 RAM 与 ROM/NVM 空间
+cargo test --locked -p ikc-device --test rsa2048_verify test_device_10_read_cos_remaining_space -- --exact --ignored --nocapture
 # SELECT 与内存信息
 cargo test --locked -p ikc-device --test rsa2048_verify test_device_01_select_and_info -- --exact --ignored --nocapture
 # 基础能力矩阵，含 RSA-4096 的对象创建探针
